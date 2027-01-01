@@ -8,7 +8,7 @@ import type { AiTerminalProcesses, TerminalScope } from '../terminal/processes.t
 import { validateTerminalInput } from '../terminal/terminalScreen.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { normalizeDiscoveryQuery, rankDiscovery } from './discovery.ts'
-import { discoverySummary, mcpExecUsage, builtinTypeScriptSignature, renderTypeScriptSignature, mcpTypeScriptOutput } from '../../../src/shared/discoveryPresentation.ts'
+import { discoverySummary, mcpExecUsage, builtinTypeScriptSignature, renderTypeScriptSignature, mcpOutputSchema, mcpResultSummary } from '../../../src/shared/discoveryPresentation.ts'
 import { DeferredOperation } from './approval.ts'
 import { maxResultBytes } from './executor.ts'
 import { prepareMutation, type PreparedMutation, type MutationName } from './mutations.ts'
@@ -273,11 +273,11 @@ export function createWorkspaceRegistry(rootForProject: () => Promise<string|nul
           // schemas or names.
           const publicContract=isJavaScriptCodeMode()
             ? {name:contract.name,category:contract.category,example:contract.example,signature:'inputSchema' in contract
-                ? renderTypeScriptSignature({name:'tools.'+contract.name,description:contract.description,inputSchema:contract.inputSchema,outputSchema:mcpTypeScriptOutput(contract.outputSchema),
-                  resultDescription:'MCP result wrapper with status, text content, optional structuredContent and images. Inspect status before using the result.'})
+                ? renderTypeScriptSignature({name:'tools.'+contract.name,description:contract.description,inputSchema:contract.inputSchema,outputSchema:mcpOutputSchema(contract.outputSchema),
+                  resultDescription:mcpResultSummary})
                 : builtinTypeScriptSignature(contract.name,contract.description,contract.parameters,contract.result)}
             : 'inputSchema' in contract
-              ? {name:contract.name,category:contract.category,usage:mcpExecUsage(contract.description,contract.inputSchema,contract.example.code)}
+              ? {name:contract.name,category:contract.category,usage:mcpExecUsage(contract.description,contract.inputSchema,contract.example.code,mcpResultSummary,mcpOutputSchema(contract.outputSchema))}
               : contract
           if(('usage' in publicContract && typeof publicContract.usage==='string' && Buffer.byteLength(publicContract.usage)>16000) ||
              ('signature' in publicContract && typeof publicContract.signature==='string' && Buffer.byteLength(publicContract.signature)>16000))

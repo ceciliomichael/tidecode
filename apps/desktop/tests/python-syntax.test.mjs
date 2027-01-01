@@ -153,3 +153,84 @@ test('Source-owned parser rejects malformed final syntax and bounded pathologica
   assert.equal(calls, 0)
 })
 
+
+test('Optional injected tool imports preserve namespace, dispatch, and approval options',async()=>{
+  const calls=[]
+  const dispatch=async(name,args,s,options)=>{calls.push({name,args,options});return args}
+  const expected=[{path:'a'},{path:'b'},{path:'c'}]
+  const code='import tools as t\nfrom tools import read, list as ls\nreturn [t.read(path="a"),read(path="b"),ls(path="c",_options={"requireApproval":True})]'
+  assert.deepEqual(await executePythonCodeMode(code,dispatch,signal()),expected)
+  assert.deepEqual(calls.map(c=>c.name),['read','read','list'])
+  assert.deepEqual(calls.at(-1).options,{requireApproval:true})
+  calls.length=0
+  for(const code of [
+    'import os\nreturn tools.read(path=".")',
+    'from tools import unknown\nreturn tools.read(path=".")',
+    'from tools import read\nreturn read',
+    'import tools as t\nreturn t',
+    'from tools import read\nread = 1\nreturn read',
+    'tools.read(path=".")\nimport tools',
+    'from tools import constructor\nreturn tools.read(path=".")',
+  ]){
+    const result=await executePythonCodeMode(code,dispatch,signal())
+    assert.equal(result.status,'error',code)
+    assert.match(result.message,/Python tool code, line \d+, column \d+:/,code)
+  }
+  assert.equal(calls.length,0)
+})
+
+test('Python batches List and Read within loops using local JSON methods without additional provider calls',async t=>{
+  const root=await mkdtemp(path.join(await realpath(tmpdir()),'tidecode-data-'))
+  t.after(()=>rm(root,{recursive:true,force:true}))
+  const {mkdir,writeFile}=await import('node:fs/promises')
+  await mkdir(path.join(root,'src'));await mkdir(path.join(root,'docs'))
+  await writeFile(path.join(root,'src','a.ts'),'const a=1')
+  await writeFile(path.join(root,'docs','b.md'),'# B')
+  const {dispatch}=createWorkspaceRegistry(async()=>root,undefined,{mode:'Manual',ask:async()=>assert.fail(),apply:async()=>assert.fail(),recycle:async()=>assert.fail()})
+  const called=[]
+  const run=code=>executePythonCodeMode(code,async(...args)=>{called.push(args[0]);return dispatch(...args)},signal())
+  const described=await run('return tools.describe(name=["list","read"])')
+  assert.deepEqual(described.tools.map(tool=>tool.name),['list','read'])
+  called.length=0
+  const r=await run([
+    'out = []',
+    'for folder in ["src", "docs"]:',
+    '    r = tools.list(path=folder)',
+    '    for entry in r.get("entries", []):',
+    '        if entry.get("kind") != "file": continue',
+    '        if not entry.get("name", "").endswith(".ts"): continue',
+    '        out.append(tools.read(path=folder + "/" + entry.get("name")))',
+    'return {"count": len(out), "files": out}',
+  ].join('\n'))
+  assert.deepEqual(called,['list','read','list'])
+  assert.equal(r.count,1,JSON.stringify(r))
+  assert.match(r.files[0].text,/const a=1/)
+  called.length=0
+  const data=await run([
+    'd = {"nil": None, "count": 0, "items": [" A ", "B"]}',
+    'out = []',
+    'for i, v in enumerate(d.get("items")):',
+    '    out.append([i, v.strip().lower()])',
+    'for k, v in d.items():',
+    '    if k == "count": break',
+    '    out.append([k, v])',
+    'out.extend(range(2, 5))',
+    'return [out, d.get("nil", 5), d.get("missing", 5), d.get("constructor", 5), "count" in d, "x" not in d, d.get("nil") is None, [] or [1], [1] and 3, not [], sorted([3,1,2]), sum(range(4)), ",".join(["x","y"]), "ababa".replace("a","z",2), int("12")]',
+  ].join('\n'))
+  assert.deepEqual(data,[[[0,'a'],[1,'b'],['nil',null],2,3,4],null,5,5,true,true,true,[1],3,true,[1,2,3],6,'x,y','zbzba',12])
+  for(const code of [
+    'tools.list(path=".")\nreturn {}.constructor()',
+    'tools.list(path=".")\nreturn {}["constructor"]()',
+    'tools.list(path=".")\nreturn tools.list.get("x")',
+    'tools.list(path=".")\nreturn open("secret")',
+    'tools.list(path=".")\nbreak',
+    'tools.list(path=".")\nreturn {}.get()',
+  ]){
+    const denied=await run(code)
+    assert.equal(denied.status,'error',code)
+  }
+  assert.equal(called.length,0)
+  const bounded=await run('return range(100001)')
+  assert.equal(bounded.status,'error')
+  assert.match(bounded.message,/range exceeds/)
+})

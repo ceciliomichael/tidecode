@@ -53,7 +53,7 @@ function describeType(value: unknown, depth = 0): string {
   return parts.join('; ') || 'any'
 }
 
-export function mcpExecUsage(description: string, schema: Schema, code: string): string {
+export function mcpExecUsage(description: string, schema: Schema, code: string, result?: string, outputSchema?: Schema): string {
   const lines: string[] = []
   const comment = code.startsWith('return tools.') ? '# ' : '// '
   if (description.trim()) lines.push(comment+line(description))
@@ -70,6 +70,8 @@ export function mcpExecUsage(description: string, schema: Schema, code: string):
     const details = describeType(constraints)
     if(details!=='any') lines.push(comment+'Arguments: '+details)
   }
+  if(result?.trim())lines.push(comment+'Returns: '+line(result))
+  if(outputSchema)lines.push(comment+'Return type: '+describeType(outputSchema))
   lines.push(code)
   return lines.map(line=>line.replace(/[\u2028\u2029]/g,' ')).join('\n')
 }
@@ -125,7 +127,9 @@ export {renderTypeScriptSignature}
 /** An MCP output schema describes the server's structuredContent, not the
  * complete TideCode tool result. Scope local refs beneath the optional member
  * so the generated signature does not promise an unwrapped server response. */
-export function mcpTypeScriptOutput(schema:Schema|undefined):Schema|undefined {
+export const mcpResultSummary = 'MCP result wrapper with status, text content, optional structuredContent and images. Inspect status before using the result.'
+
+export function mcpOutputSchema(schema:Schema|undefined):Schema|undefined {
   if(!schema)return undefined
   let nodes=0
   const scope=(value:unknown,depth=0):unknown=>{

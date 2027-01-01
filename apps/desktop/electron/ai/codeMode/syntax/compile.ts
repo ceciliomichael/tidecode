@@ -1,4 +1,5 @@
 import { type Span, MAX_DEPTH, syntaxError } from './tokens.ts'
+import { dataHelperSource } from './dataOperations.ts'
 import { parsePythonToolCode } from './pythonParser.ts'
 import type { BinaryOperator, Expr, Stmt } from './ir.ts'
 
@@ -19,6 +20,7 @@ const quote = (string: string) => JSON.stringify(string)
 const binary: Record<BinaryOperator, string> = {
   '+': '+', '-': '-', '*': '*', '/': '/', '%': '%', '==': '===', '!=': '!==',
   '<': '<', '>': '>', '<=': '<=', '>=': '>=', and: '&&', or: '||',
+  is: '===', 'is not': '!==', in: '', 'not in': '',
 }
 
 /** Compile the fully parsed restricted Python AST to trusted JavaScript syntax.
@@ -31,9 +33,15 @@ export function compilePythonToolCode(source: string, options: CompilePythonOpti
 
 function compileProgram(program: readonly Stmt[], options: CompilePythonOptions = {}): string {
   const locals = new Set<string>()
+  let usesData = false
+  let booleanTemp = 0
   const isTool = options.isTool ?? defaultIsTool
   function safeDepth(node: Span, depth: number) {
     if (depth > MAX_DEPTH) syntaxError(node, 'Expression is too deeply nested.')
+  }
+  function validateTool(path:readonly string[],span:Span){
+    if(!defaultIsTool(path)||forbiddenRootNames.has(path[0])||!isTool(path))
+      syntaxError(span,'Use an exact registered tool function name.')
   }
   function expression(expr: Expr, depth: number): string {
     safeDepth(expr, depth)
@@ -47,14 +55,32 @@ function compileProgram(program: readonly Stmt[], options: CompilePythonOptions 
       case 'dict':
         return '{' + expr.entries.map(entry => '[' + quote(entry.key) + ']:' + render(entry.value)).join(',') + '}'
       case 'member': return '(' + render(expr.object) + ')[' + render(expr.key) + ']'
-      case 'unary': return '(' + (expr.op === 'not' ? '!' : expr.op) + render(expr.argument) + ')'
-      case 'binary': return '(' + render(expr.left) + binary[expr.op] + render(expr.right) + ')'
+      case 'unary':
+        if (expr.op === 'not') {
+          usesData = true
+          return '(!$pyData("bool",null,[' + render(expr.argument) + ']))'
+        }
+        return '(' + expr.op + render(expr.argument) + ')'
+      case 'binary':
+        if (expr.op === 'and' || expr.op === 'or') {
+          usesData = true
+          const temp = '$pyBool' + booleanTemp++
+          locals.add(temp)
+          const left = render(expr.left), right = render(expr.right), truth = '$pyData("bool",null,[' + temp + '])'
+          return '(' + temp + '=' + left + ',' + truth + '?' + (expr.op === 'and' ? right + ':' + temp : temp + ':' + right) + ')'
+        }
+        if (expr.op === 'in' || expr.op === 'not in') {
+          usesData = true
+          return '(' + (expr.op === 'not in' ? '!' : '') + '$pyData("contains",null,[' + render(expr.left) + ',' + render(expr.right) + ']))'
+        }
+        return '(' + render(expr.left) + binary[expr.op] + render(expr.right) + ')'
+      case 'data_call':
+        usesData = true
+        return '$pyData(' + quote(expr.name) + ',' + (expr.receiver ? render(expr.receiver) : 'null') + ',[' + expr.args.map(render).join(',') + '])'
       case 'call': {
         // Disallow reaching any inherited function through the top-level tools object
         // even if the supplied registry check is permissive.
-        if (!defaultIsTool(expr.path) || forbiddenRootNames.has(expr.path[0]) || !isTool(expr.path)) {
-          syntaxError(expr, 'Use an exact registered tool function name.')
-        }
+        validateTool(expr.path,expr)
         const args = '{' + expr.args.map(entry => '[' + quote(entry.key) + ']:' + render(entry.value)).join(',') + '}'
         const access = 'tools' + expr.path.map(part => '[' + quote(part) + ']').join('')
         return '(await ' + access + '(' + args + (expr.options === undefined ? '' : ',' + render(expr.options)) + '))'
@@ -75,22 +101,30 @@ function compileProgram(program: readonly Stmt[], options: CompilePythonOptions 
         }
         case 'expression': return render(stmt.value) + ';'
         case 'pass': return ';'
+        case 'break': return 'break;'
+        case 'continue': return 'continue;'
+        case 'tool_import': for(const entry of stmt.names)validateTool([entry.name],entry); return ';'
         case 'if':
+          usesData = true
           return stmt.branches.map((branch, index) => {
             const block = '{' + nested(branch.body) + '}'
             return branch.condition !== undefined
-              ? (index === 0 ? 'if' : 'else if') + '(' + render(branch.condition) + ')' + block
+              ? (index === 0 ? 'if' : 'else if') + '($pyData("bool",null,[' + render(branch.condition) + ']))' + block
               : 'else' + block
           }).join('')
         case 'for': {
-          const name = '$py_' + stmt.name
-          locals.add(name)
-          return 'for(' + name + ' of ' + render(stmt.iterable) + '){' + nested(stmt.body) + '}'
+          const names = stmt.names.map(name => '$py_' + name)
+          names.forEach(name => locals.add(name))
+          usesData = true
+          const iterable = '$pyData("iter",null,[' + render(stmt.iterable) + '])'
+          if (names.length === 1) return 'for(' + names[0] + ' of ' + iterable + '){' + nested(stmt.body) + '}'
+          const item = '$pyLoop' + booleanTemp++
+          return 'for(const ' + item + ' of ' + iterable + '){[' + names.join(',') + ']=$pyData("unpack",null,[' + item + ',' + names.length + ']);' + nested(stmt.body) + '}'
         }
       }
     }).join('\n')
   }
   const body = statements(program)
   if (!body.trim()) syntaxError({ line: 1, column: 1 }, 'Provide Python tool code.')
-  return (locals.size ? 'let ' + [...locals].join(',') + ';\n' : '') + body
+  return (usesData ? dataHelperSource() : '') + (locals.size ? 'let ' + [...locals].join(',') + ';\n' : '') + body
 }

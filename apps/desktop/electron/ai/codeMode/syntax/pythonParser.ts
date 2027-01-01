@@ -1,9 +1,11 @@
 import { type Token, type Span, RESERVED_NAMES, MAX_DEPTH, syntaxError } from './tokens.ts'
 import { tokenizePython } from './pythonLexer.ts'
+import { builtinArity, methodArity } from './dataOperations.ts'
 import type { BinaryOperator, UnaryOperator, Branch, Entry, Expr, Stmt } from './ir.ts'
 
 const precedence = new Map<BinaryOperator, number>([
   ['or', 1], ['and', 2], ['==', 4], ['!=', 4], ['<', 4], ['>', 4], ['<=', 4], ['>=', 4],
+  ['in', 4], ['not in', 4], ['is', 4], ['is not', 4],
   ['+', 5], ['-', 5], ['*', 6], ['/', 6], ['%', 6],
 ])
 const location = (t: Span): Span => ({ line: t.line, column: t.column })
@@ -16,7 +18,9 @@ export function parsePythonToolCode(source: string): Stmt[] {
 class PythonParser {
   private index = 0
   private depth = 0
+  private loopDepth = 0
   private readonly tokens: Token[]
+  private readonly aliases=new Map<string,string[]>()
   constructor(tokens: Token[]) { this.tokens = tokens }
 
   private current(): Token { return this.tokens[this.index] }
@@ -46,9 +50,52 @@ class PythonParser {
 
   parse(): Stmt[] {
     const result: Stmt[] = []
-    while (!this.at('eof')) result.push(this.statement())
+    let prologue=true
+    while (!this.at('eof')) {
+      if(this.is('import')||this.is('from')){
+        if(!prologue)syntaxError(this.current(),'Optional tools imports must appear before executable statements.')
+        result.push(this.toolImport())
+      }else{
+        prologue=false
+        result.push(this.statement())
+      }
+    }
     if (!result.length) syntaxError(this.current(), 'Provide Python tool code.')
     return result
+  }
+
+  /** These are compile-time aliases for the already injected namespace,
+   * never a Python module loader or runtime binding. */
+  private toolImport():Stmt {
+    const start=this.advance(),span=location(start),names:(Span&{name:string})[]=[]
+    if(!this.take('tools'))syntaxError(this.current(),'Only optional imports from the injected tools namespace are supported; native modules are unavailable.')
+    const bind=(token:Token,path:string[])=>{
+      if(token.kind!=='name'||RESERVED_NAMES.has(token.value)||(token.value==='tools'&&path.length))
+        syntaxError(token,'Use an ordinary, non-reserved tool alias.')
+      const existing=this.aliases.get(token.value)
+      if(existing&&existing.join('.')!==path.join('.'))syntaxError(token,'Conflicting imported tool alias.')
+      this.aliases.set(token.value,path)
+    }
+    if(start.value==='import'){
+      if(this.take('as'))bind(this.expectKind('name','Expected a tools namespace alias.'),[])
+    }else{
+      this.expect('import')
+      const parenthesized=this.take('(')
+      for(;;){
+        const name=this.expectKind('name','Import an exact registered tool function, not a wildcard.')
+        if(RESERVED_NAMES.has(name.value))syntaxError(name,'Expected a registered tool function name.')
+        names.push({...location(name),name:name.value})
+        bind(this.take('as')?this.expectKind('name','Expected a tool alias.'):name,[name.value])
+        if(parenthesized&&this.take(')'))break
+        if(!this.take(',')){
+          if(parenthesized)this.expect(')')
+          break
+        }
+        if(parenthesized&&this.take(')'))break
+      }
+    }
+    this.expectKind('newline','Only optional tools imports are supported; use named imports at the start of exec.')
+    return {...span,kind:'tool_import',names}
   }
 
   private statement(): Stmt {
@@ -66,6 +113,9 @@ class PythonParser {
       statement = { ...span, kind: 'return', value }
     } else if (this.take('pass')) {
       statement = { ...span, kind: 'pass' }
+    } else if (this.is('break') || this.is('continue')) {
+      if (!this.loopDepth) syntaxError(start, 'Loop control requires an enclosing for loop.')
+      statement = { ...span, kind: this.advance().value as 'break' | 'continue' }
     } else if (start.kind === 'name' && this.next().kind === 'op' && this.next().value === '=') {
       const name = this.variable(this.advance())
       this.expect('=')
@@ -78,8 +128,8 @@ class PythonParser {
   }
 
   private variable(token: Token): string {
-    if (token.kind !== 'name' || token.value === 'tools' || RESERVED_NAMES.has(token.value)) {
-      syntaxError(token, 'Use a simple variable name other than tools.')
+    if (token.kind !== 'name' || token.value === 'tools' || this.aliases.has(token.value) || RESERVED_NAMES.has(token.value)) {
+      syntaxError(token, 'Use a simple variable name other than tools or an imported tool alias.')
     }
     return token.value
   }
@@ -109,10 +159,15 @@ class PythonParser {
   }
   private forStatement(): Stmt {
     const start = this.advance()
-    const name = this.variable(this.advance())
+    const names = [this.variable(this.advance())]
+    while (this.take(',')) names.push(this.variable(this.advance()))
+    if (new Set(names).size !== names.length) syntaxError(start, 'Loop target names must be distinct.')
     this.expect('in')
     const iterable = this.expression()
-    return { ...location(start), kind: 'for', name, iterable, body: this.suite() }
+    this.loopDepth++
+    try {
+      return { ...location(start), kind: 'for', names, iterable, body: this.suite() }
+    } finally { this.loopDepth-- }
   }
 
   private tupleExpression(): Expr {
@@ -130,11 +185,14 @@ class PythonParser {
       let left = this.prefix()
       let comparison = false
       for (;;) {
-        const token = this.current(), op = token.value as BinaryOperator
+        const token = this.current()
+        const compound = (token.value === 'not' && this.next().value === 'in') || (token.value === 'is' && this.next().value === 'not')
+        const op = (compound ? token.value + ' ' + this.next().value : token.value) as BinaryOperator
         const rank = (token.kind === 'name' || token.kind === 'op') ? precedence.get(op) : undefined
         if (rank === undefined || rank < minimum) break
         if (rank === 4 && comparison) syntaxError(token, 'Use separate comparisons rather than a chained comparison.')
         this.advance()
+        if (compound) this.advance()
         const right = this.expression(rank + 1)
         left = { ...location(token), kind: 'binary', op, left, right }
         comparison = rank === 4
@@ -174,7 +232,13 @@ class PythonParser {
       if (token.value === 'True' || token.value === 'False' || token.value === 'None') {
         return { ...span, kind: 'literal', value: token.value === 'None' ? null : token.value === 'True' }
       }
-      if (RESERVED_NAMES.has(token.value)) syntaxError(token, 'Unsupported syntax: ' + token.value + '.')
+      if (RESERVED_NAMES.has(token.value)) syntaxError(token, 'Unsupported syntax: ' + token.value + '. Optional tools imports belong at the start of exec.')
+      const alias=this.aliases.get(token.value)
+      if(alias){
+        let target:Expr={...span,kind:'variable',name:'tools'}
+        for(const name of alias)target={...span,kind:'member',object:target,key:{...span,kind:'literal',value:name}}
+        return target
+      }
       return { ...span, kind: 'variable', name: token.value }
     }
     if (token.kind === 'op') {
@@ -253,6 +317,27 @@ class PythonParser {
     return reversed.reverse()
   }
   private call(span: Span, callee: Expr): Expr {
+    // Tool calls retain literal registered paths. Local JSON calls have a fixed allowlist.
+    let root = callee
+    while (root.kind === 'member') root = root.object
+    if (root.kind !== 'variable' || root.name !== 'tools') {
+      const method = callee.kind === 'member' && callee.key.kind === 'literal' && typeof callee.key.value === 'string'
+        ? callee.key.value : undefined
+      const name = callee.kind === 'variable' ? callee.name : method
+      const arity = name === undefined ? undefined : callee.kind === 'variable' ? builtinArity.get(name) : methodArity.get(name)
+      if (!name || !arity) syntaxError(callee, 'Unsupported local function or method. Use registered tools.* calls or supported JSON data helpers (get, append, len, range, etc.).')
+      const args: Expr[] = []
+      if (!this.take(')')) {
+        for (;;) {
+          args.push(this.expression())
+          if (this.take(')')) break
+          this.expect(',')
+          if (this.take(')')) break
+        }
+      }
+      if (args.length < arity[0] || args.length > arity[1]) syntaxError(callee, 'Invalid number of positional arguments for ' + name + '.')
+      return { ...span, kind: 'data_call', name, receiver: callee.kind === 'member' ? callee.object : undefined, args }
+    }
     const path = this.toolPath(callee)
     const args: Entry[] = []
     const seen = new Set<string>()

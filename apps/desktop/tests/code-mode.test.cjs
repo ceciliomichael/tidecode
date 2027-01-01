@@ -269,7 +269,7 @@ test('compact primer and actual preflight list require on-demand executable cont
   assert.match(estimate.preflightHint,/Please describe the tools you need/)
   assert.equal(codeModeExample.length,0)
   assert.match(codeModePrompt,/tools\.discover[\s\S]*tools\.describe/)
-  assert.doesNotMatch(codeModePrompt,/tools\.list\b/)
+  assert.match(codeModePrompt,/after describing list:[\s\S]*tools\.list\(path=path\)[\s\S]*r\.get\("entries", \[\]\)/)
 
 
   const fakeTerminal={manager:{},scope:{}}
@@ -341,10 +341,14 @@ test('code-only create_file preserves quotes, backticks and multiline content',a
 test('unsupported Node APIs return actionable sandbox guidance without host operations', async () => {
   const [{executeCodeMode},{codeModeToolInstructions,codeModeExample}]=await Promise.all([executor,prompt])
   assert.deepEqual(codeModeExample,[])
-  assert.match(codeModeToolInstructions,/only (?:TideCode )?tools\.\* (?:functions|calls)/i)
-  assert.match(codeModeToolInstructions,/no imports/i)
+  assert.match(codeModeToolInstructions,/external actions must use registered tools\.\* functions or supported aliases/i)
+  assert.match(codeModeToolInstructions,/no native module imports/i)
   let calls=0
   const dispatch=async()=>{calls++;return null}
+  assert.deepEqual(await executeCodeMode('return [typeof __tidecodeInvoke, Object.getPrototypeOf(tools) === null, Object.isFrozen(tools)]',dispatch,abort()),['undefined',true,true])
+  const bypass=await executeCodeMode('return JSON.parse(await __tidecodeInvoke("read", JSON.stringify({args:{path:"secret"}})))',dispatch,abort())
+  assert.equal(bypass.status,'error')
+  assert.equal(calls,0)
   const failure=await executeCodeMode('const fs = require("fs"); return fs.readFileSync("README.md","utf8")',dispatch,abort())
   assert.equal(failure.status,'error');assert.match(failure.message,/No require, fs/);assert.match(failure.message,/TideCode tools\.\*/)
   assert.equal(calls,0)
@@ -357,6 +361,12 @@ test('unsupported Node APIs return actionable sandbox guidance without host oper
 
   const badField=await executeCodeMode('return ({}).content.split("\\n")',dispatch,abort())
   assert.equal(badField.status,'error');assert.match(badField.message,/TypeError/)
+  assert.equal(calls,0)
+  const deep='let x={}; for(let i=0;i<70;i++) x={x}; '
+  const nested=await executeCodeMode(deep+'return await tools.read({path:x});',dispatch,abort())
+  assert.equal(nested.status,'error');assert.match(nested.message,/nesting/)
+  const oversized=await executeCodeMode(deep+'return x;',dispatch,abort())
+  assert.equal(oversized.status,'error');assert.match(oversized.message,/nesting/)
   assert.equal(calls,0)
 })
 
@@ -413,6 +423,8 @@ test('omitted return exposes real results directly, without replay or false succ
   assert.equal(incomplete.status,'error')
   assert.equal(incomplete.code,'INCOMPLETE_OPERATIONS')
   assert.equal(incomplete.results.length,24)
+  const unawaited=await executeCodeMode('tools.read({path:"file.txt"});',async()=>{await new Promise(resolve=>setTimeout(resolve,30));return {text:'completed'}},abort())
+  assert.deepEqual(unawaited,{text:'completed'})
   const empty=await executeCodeMode('const a = 1;',dispatch,abort())
   assert.equal(empty.code,'MISSING_RETURN')
   assert.equal(await executeCodeMode('await tools.read({path:"file.txt"}); return null;',dispatch,abort()),null)
@@ -874,7 +886,7 @@ test('Describe accepts an array, returns each contract once, and keeps mixed MCP
   const [{createWorkspaceRegistry},{executeCodeMode},{mcpFunctionName},{formatToolResultMarkdown}]=await Promise.all([registry,executor,import('../src/shared/mcpNames.ts'),import('../electron/ai/codeMode/resultMarkdown.ts')])
   const remote=mcpFunctionName('Example','read.file')
   const bigA=mcpFunctionName('Example','large_a'),bigB=mcpFunctionName('Example','large_b')
-  const mcpContract=(name,description)=>({name,category:'mcp',description,inputSchema:{type:'object'},example:{code:'return await tools.'+name+'({})'}})
+  const mcpContract=(name,description)=>({name,category:'mcp',description,inputSchema:{type:'object'},...(name===remote?{outputSchema:{type:'object',properties:{text:{type:'string'}},required:['text']}}:{}),example:{code:'return await tools.'+name+'({})'}})
   const mcp={contracts:()=>[mcpContract(remote,'Read remote file.'),mcpContract(bigA,'A'.repeat(9000)),mcpContract(bigB,'B'.repeat(9000))]}
   const policy={mode:'Manual',ask:async()=>assert.fail(),apply:async()=>assert.fail(),recycle:async()=>assert.fail()}
   const receipts=[]
@@ -891,6 +903,9 @@ test('Describe accepts an array, returns each contract once, and keeps mixed MCP
   const markdown=formatToolResultMarkdown(JSON.stringify(result))
   for(const tool of result.tools)assert.ok(markdown.includes(tool.usage??tool.example.code),tool.name)
   assert.doesNotMatch(markdown,/inputSchema|\{\s*"kind"/)
+  const remoteDescription=result.tools.find(tool=>tool.name===remote).usage
+  assert.match(remoteDescription,/Returns: MCP result wrapper/)
+  assert.match(remoteDescription,/Return type:.*structuredContent\?: \{text: string\}/)
   assert.equal((await dispatch('describe',{name:'read'},abort())).kind,'tool-description')
   const before=receipts.filter(r=>r.kind==='discovery').length
   for(const invalid of [[],['read','unknown'],['read',null],Array(25).fill('read')]){

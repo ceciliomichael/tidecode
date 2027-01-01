@@ -543,7 +543,7 @@ app.whenReady().then(async () => {
           }
           let events
           if(round===1) {
-            events=[begin,...thought('Finding the tools'),...progress('I will inspect the project.',1),...call('return tools.discover(query="read file")','code_mode_hidden_list','exec',2),...call('return tools.describe(name="read")','code_mode_hidden_describe','exec',3),...call('return tools.list(path="@workspace")','code_mode_read_contract','exec',4),end]
+            events=[begin,...thought('Finding the tools'),...progress('I will inspect the project.',1),...call('return tools.discover(query="read file")','code_mode_hidden_list','exec',2),...call('return tools.describe(name="read")','code_mode_hidden_describe','exec',3),...call('from tools import list as ls\nresults = []\nfor folder in ["@workspace"]:\n    r = ls(path=folder)\n    if r.get("entries", []): results.append(r)\nreturn results[0]','code_mode_read_contract','exec',4),end]
           } else if(round===2) {
             const output=body.input.find(item=>item.type==='function_call_output'&&item.call_id==='code_mode_read_contract')
             assert.match(output.output,/Directory listing/)
@@ -554,7 +554,7 @@ app.whenReady().then(async () => {
           } else if(round===4) {
             const output=body.input.find(item=>item.type==='function_call_output'&&item.call_id==='code_mode_read')
             assert.match(output.output,/const answer = 42/)
-            events=[begin,...thought('Checking current tools'),...call('return tools.read(path="transfer-target")','code_mode_next_discovery','exec'),end]
+            events=[begin,...thought('Checking current tools'),...call('return tools.list(path="transfer-target")','code_mode_next_discovery','exec'),end]
           } else if(round===6){
             events=[begin,...thought('Finding MCP functions'),...call('return tools.discover(category="mcp",query="routes.check_subdomain")','mcp_hidden_list','exec'),end]
           } else if(round===7){
@@ -2276,9 +2276,14 @@ app.whenReady().then(async () => {
       const nested=path.join(alpha,'nested-feature'),nestedSub=path.join(nested,'sub')
       assert.equal(readFileSync(path.join(nestedSub,'a.txt'),'utf8'),'A');assert.equal(readFileSync(path.join(nestedSub,'b.txt'),'utf8'),'B')
       await until(hasExplorerText('nested-feature'),'New parent directory appears in Explorer')
-      await clickText('[aria-label="Project files"] button','nested-feature')
+      // Mutation-triggered refresh can restore an already-expanded parent.
+      const ensureFolderOpen=async name=>{
+        const open=await js(`[...document.querySelectorAll('[aria-label="Project files"] button')].find(button=>button.textContent.trim()===${JSON.stringify(name)})?.getAttribute('aria-expanded')==='true'`)
+        if(!open)await clickText('[aria-label="Project files"] button',name)
+      }
+      await ensureFolderOpen('nested-feature')
       await until(hasExplorerText('sub'),'Nested folder appears in Explorer')
-      await clickText('[aria-label="Project files"] button','sub')
+      await ensureFolderOpen('sub')
       await until(hasExplorerText('a.txt'),'Nested file appears in Explorer')
       const nestedTurn=await js("[...document.querySelectorAll('[aria-label=You]')].at(-1).dataset.turnId")
       const undoNested=async()=>{

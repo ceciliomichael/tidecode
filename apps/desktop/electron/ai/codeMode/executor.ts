@@ -9,6 +9,20 @@ import type { CodeModeDispatch } from './registry.ts'
 const requireHere = createRequire(typeof __filename === 'string' ? __filename : import.meta.url)
 export const maxResultBytes = 16_384
 
+// Bound nested structured data independently of source/string payload size.
+function validateJsonShape(value:unknown):void {
+  const pending:{value:unknown;depth:number}[]=[{value,depth:0}]
+  let nodes=0
+  while(pending.length){
+    const current=pending.pop()!
+    if(++nodes>100000||current.depth>64)throw new Error('JSON value exceeds the supported nesting or element budget.')
+    if(current.value&&typeof current.value==='object'){
+      for(const item of Object.values(current.value))pending.push({value:item,depth:current.depth+1})
+      if(pending.length+nodes>100000)throw new Error('JSON value exceeds the supported element budget.')
+    }
+  }
+}
+
 // Fixed trusted worker. Model JavaScript is evaluated only by QuickJS WASM, never
 // by Node/V8. The only bridge transfers bounded JSON and named operations.
 const workerSource = String.raw`
@@ -53,6 +67,8 @@ const { getQuickJS } = require(workerData.modulePath);
     if (state.type === 'pending') return;
     if (state.type === 'rejected') { const detail=guestError(state.error); state.error.dispose(); finish({kind:'error',message:detail + (detail.startsWith('ReferenceError') || !detail ? 'No require, fs, imports, process or fetch; use TideCode tools.* and await/return.' : 'Check exact tool result fields before retrying.')}); return; }
     try {
+      // A forgotten await must not make an issued operation disappear.
+      if (pending.size) return;
       if (vm.typeof(state.value) === 'undefined') { finish({kind:'no-return',attempted:serial}); return; }
       const value = vm.getString(state.value);
       if (Buffer.byteLength(value) > workerData.maxResultBytes) finish({kind:'error',message:'Result is too large. Filter or return fewer entries.'});
@@ -70,7 +86,7 @@ const { getQuickJS } = require(workerData.modulePath);
   });
   vm.setProp(vm.global, '__tidecodeInvoke', bridge);
   bridge.dispose();
-  const setup = vm.evalCode('(()=>{const invoke=(name)=>async(args={},options)=>JSON.parse(await __tidecodeInvoke(name,JSON.stringify({args,options})));const member=name=>/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(name)?"."+name:"["+JSON.stringify(name)+"]";const property=(name)=>typeof name==="string"&&name!=="then"&&name!=="toJSON";const mcp=new Proxy(Object.create(null),{get(_,server){if(!property(server))return undefined;return new Proxy(Object.create(null),{get(_,tool){return property(tool)?invoke("mcp"+member(server)+member(tool)):undefined;}})}});globalThis.tools=Object.freeze(Object.assign(Object.fromEntries(["discover","describe","read","list","search","create_file","edit_file","delete","terminal","monitor","terminal_input","terminate","skill_list"].map(name=>[name,invoke(name)])),{mcp}));})()');
+  const setup = vm.evalCode('(()=>{const hostInvoke=globalThis.__tidecodeInvoke;delete globalThis.__tidecodeInvoke;const invoke=(name)=>async(args={},options)=>JSON.parse(await hostInvoke(name,JSON.stringify({args,options})));const member=name=>/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(name)?"."+name:"["+JSON.stringify(name)+"]";const property=(name)=>typeof name==="string"&&name!=="then"&&name!=="toJSON";const mcp=new Proxy(Object.create(null),{get(_,server){if(!property(server))return undefined;return new Proxy(Object.create(null),{get(_,tool){return property(tool)?invoke("mcp"+member(server)+member(tool)):undefined;}})}});Object.defineProperty(globalThis,"tools",{value:Object.freeze(Object.assign(Object.create(null),Object.fromEntries(["discover","describe","read","list","search","create_file","edit_file","delete","terminal","monitor","terminal_input","terminate","skill_list"].map(name=>[name,invoke(name)])),{mcp})),writable:false,configurable:false});})()');
   if (setup.error) { setup.error.dispose(); finish({kind:'error',message:'Runtime initialization failed.'}); return; }
   setup.value.dispose();
   // The function's source is provided as data exclusively to the guest engine.
@@ -132,6 +148,7 @@ export async function executeCodeMode(code: unknown, dispatch: CodeModeDispatch,
       if (finished) return
       let json = JSON.stringify(value ?? null)
       if (Buffer.byteLength(json) > maxResultBytes) json = JSON.stringify({ status: 'error', message: 'Tool result exceeds the output limit; request fewer results.' })
+      else try{validateJsonShape(JSON.parse(json))}catch{json=JSON.stringify({status:'error',message:'Tool result exceeds the nesting or element budget. The operation may already have completed; verify before retrying.'})}
       completedResults.set(id,json)
       worker.postMessage({ kind: 'reply', id, json })
     }
@@ -183,8 +200,10 @@ export async function executeCodeMode(code: unknown, dispatch: CodeModeDispatch,
       if (message?.kind === 'result') {
         try {
           if (typeof message.value !== 'string' || Buffer.byteLength(message.value) > maxResultBytes) throw new Error()
-          settle(JSON.parse(message.value))
-        } catch { error('Invalid JavaScript result.') }
+          const value=JSON.parse(message.value)
+          validateJsonShape(value)
+          settle(value)
+        } catch { error('Invalid JavaScript result or nesting/element budget exceeded.') }
         return
       }
       if (message?.kind === 'error') { error(String(message.message).slice(0, 200)); return }
@@ -199,7 +218,7 @@ export async function executeCodeMode(code: unknown, dispatch: CodeModeDispatch,
       // workspace registry. The four-operation read concurrency cap remains.
       if (readOnly && concurrentReads >= 4) { reply(message.id, { status: 'error', message: 'Too many concurrent reads.' }); return }
       let envelope: {args?:unknown;options?:unknown}
-      try { envelope = JSON.parse(message.json) } catch { reply(message.id, { status: 'error', message: 'Invalid tool parameters.' }); return }
+      try { envelope = JSON.parse(message.json); validateJsonShape(envelope) } catch { reply(message.id, { status: 'error', message: 'Invalid tool parameters or nesting/element budget exceeded.' }); return }
       if (readOnly) concurrentReads++
       const id = message.id
       const task = dispatch(message.name, envelope?.args, operation.signal, envelope?.options).then(
