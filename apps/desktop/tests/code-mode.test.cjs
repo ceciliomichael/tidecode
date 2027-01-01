@@ -115,11 +115,10 @@ test('custom provider structured exec round trip preserves matched result and st
   await runCodeMode(req,16384,true,abort(),e=>events.push(e),async(...args)=>{assert.equal(receipts.length,invocations,'Previous receipt is published before the next sequential operation');assert.ok(events.some(event=>event.type==='working'),'Working notification precedes execution');invocations++;return dispatch(...args)},(r,s,e,step)=>streamCustomChat(profile,model,r,s,e,transport,step),async messages=>{persisted=messages.slice()})
   assert.equal(invocations,2);assert.equal(requests.length,2)
   assert.deepEqual(requests[0].messages[0],requests[1].messages[0])
-  const {codeModePrompt,codeModeExample}=await prompt
+  const {codeModePrompt}=await prompt
   assert.equal(requests[0].messages[0].role,'system')
   assert.match(codeModePrompt,/You are Tide,/)
   assert.match(codeModePrompt,/<tool_instructions>[\s\S]*tools\.discover[\s\S]*tools\.describe/)
-  assert.deepEqual(codeModeExample,[])
   assert.equal(requests[0].messages[0].content,codeModePrompt)
   assert.equal(requests[0].messages[1].content,req.messages[0].content)
   assert.deepEqual(requests[0].messages.slice(0,2),requests[1].messages.slice(0,2))
@@ -207,10 +206,9 @@ test('ChatGPT Responses request declares exec with upfront contracts and matched
   await runCodeMode({...req,model:'gpt-6.1-sol'},272000,false,abort(),e=>events.push(e),dispatch,(r,s,e,step)=>streamChat('fake',r,s,e,transport,step))
   assert.equal(requests.length,2);assert.equal(events.filter(e=>e.type==='text').map(e=>e.delta).join(''),'Contrast.')
   assert.equal(await require('node:fs/promises').readFile(path.join(root,'multiline.js'),'utf8'),literal)
-  const {codeModePrompt,codeModeExample}=await prompt
+  const {codeModePrompt}=await prompt
   assert.equal(requests[0].input[0].role,'developer')
   assert.match(codeModePrompt,/<tool_instructions>[\s\S]*tools\.discover[\s\S]*tools\.describe/)
-  assert.deepEqual(codeModeExample,[])
   assert.equal(requests[0].input[0].content,codeModePrompt)
   assert.equal(requests[0].input[1].role,'user')
   assert.equal(requests[0].input[1].content[0].text,req.messages[0].content)
@@ -237,7 +235,7 @@ test('an incomplete or invalid tool call never executes', async () => {
 })
 
 test('system instructions remain stable and saved user messages stay unchanged', async () => {
-  const [{runCodeMode},{streamCustomChat},{codeModePrompt,codeModeExample}]=await Promise.all([loop,custom,prompt])
+  const [{runCodeMode},{streamCustomChat},{codeModePrompt}]=await Promise.all([loop,custom,prompt])
   const history=[{role:'user',content:'Original question'},{role:'assistant',content:'Original reply'},{role:'user',content:'Follow up <literal>& text'}]
   const original=structuredClone(history)
   const requests=[],events=[]
@@ -248,7 +246,6 @@ test('system instructions remain stable and saved user messages stay unchanged',
   assert.deepEqual(history,original)
   for(const request of requests){
     assert.equal(request.messages[0].content,codeModePrompt)
-    assert.deepEqual(codeModeExample,[])
     assert.deepEqual(request.messages.slice(1),original)
     assert.equal((JSON.stringify(request.messages).match(/<tool_instructions>/g)||[]).length,1)
   }
@@ -257,17 +254,16 @@ test('system instructions remain stable and saved user messages stay unchanged',
   assert.deepEqual(requests[0].messages,requests[1].messages)
 })
 
-test('compact primer and actual preflight list require on-demand executable contracts', async t => {
+test('compact system prompt and actual preflight list require on-demand executable contracts', async t => {
   const root=await fixture(t)
-  const [{codeModeExample,codeModePrompt},{executeCodeMode},{createWorkspaceRegistry},{listPreflight}]=await Promise.all([prompt,executor,registry,import('../electron/ai/codeMode/preflight.ts')])
+  const [{codeModePrompt},{executeCodeMode},{createWorkspaceRegistry},{listPreflight}]=await Promise.all([prompt,executor,registry,import('../electron/ai/codeMode/preflight.ts')])
   const {workspaceContracts,terminalContracts}=await import('../src/shared/builtinFunctions.ts')
   const {createContextSystemText}=await import('../src/shared/contextSystem.ts')
-  const estimate=JSON.parse(createContextSystemText(codeModeExample,true))
-  assert.deepEqual(estimate.example,codeModeExample)
+  const estimate=JSON.parse(createContextSystemText(true))
+  assert.equal(Object.hasOwn(estimate,"example"),false)
   assert.equal(estimate.system,codeModePrompt)
   assert.equal(estimate.preflight.length,3)
   assert.match(estimate.preflightHint,/Please describe the tools you need/)
-  assert.equal(codeModeExample.length,0)
   assert.match(codeModePrompt,/tools\.discover[\s\S]*tools\.describe/)
   assert.match(codeModePrompt,/after describing list:[\s\S]*tools\.list\(path=path\)[\s\S]*r\.get\("entries", \[\]\)/)
 
@@ -339,8 +335,7 @@ test('code-only create_file preserves quotes, backticks and multiline content',a
 })
 
 test('unsupported Node APIs return actionable sandbox guidance without host operations', async () => {
-  const [{executeCodeMode},{codeModeToolInstructions,codeModeExample}]=await Promise.all([executor,prompt])
-  assert.deepEqual(codeModeExample,[])
+  const [{executeCodeMode},{codeModeToolInstructions}]=await Promise.all([executor,prompt])
   assert.match(codeModeToolInstructions,/external actions must use registered tools\.\* functions or supported aliases/i)
   assert.match(codeModeToolInstructions,/no native module imports/i)
   let calls=0
@@ -435,8 +430,7 @@ test('omitted return exposes real results directly, without replay or false succ
 test('upfront contracts and exec round-trip through both providers; approval settings are separate and direct workspace tools are forbidden', async t => {
   const root=await fixture(t)
   await writeFile(path.join(root,'AGENTS.md'),'PRIVATE PROJECT RULE')
-  const {codeModeExample,codeModePrompt}=await prompt
-  const baseExample=codeModeExample
+  const {codeModePrompt}=await prompt
   const [{runCodeMode},{streamCustomChat},{streamChat},{createWorkspaceRegistry},{executeCodeMode}]=await Promise.all([loop,custom,chatgpt,registry,executor])
   for(const provider of ['compatible','responses']){
     const calls=[],receipts=[],requests=[],history=[],estimates=[]
@@ -487,11 +481,11 @@ test('upfront contracts and exec round-trip through both providers; approval set
       const item={type:'message',id:'msg_done',role:'assistant',status:'completed',content:[{type:'output_text',text:'Done.',annotations:[]}]}
       return sse([start,{type:'response.output_item.added',output_index:0,item:{...item,content:[],status:'in_progress'}},{type:'response.output_text.delta',item_id:item.id,output_index:0,delta:'Done.'},{type:'response.output_item.done',output_index:0,item},end])
     }
-    await runCodeMode(provider==='compatible'?{...req,codeModeExample:baseExample,terminalEnabled:true}:{...req,model:'gpt-6.1-sol',codeModeExample:baseExample,terminalEnabled:true},16384,provider==='compatible',abort(),event=>{if(event.type==='context')estimates.push(event.estimate)},dispatch,
+    await runCodeMode(provider==='compatible'?{...req,terminalEnabled:true}:{...req,model:'gpt-6.1-sol',terminalEnabled:true},16384,provider==='compatible',abort(),event=>{if(event.type==='context')estimates.push(event.estimate)},dispatch,
       (r,s,e,step)=>provider==='compatible'?streamCustomChat(profile,model,r,s,e,transport,step):streamChat('fake',r,s,e,transport,step),async m=>history.splice(0,history.length,...m))
     assert.ok(estimates.length>requests.length)
     const {createContextSystemText}=await import('../src/shared/contextSystem.ts')
-    const fixedTokens=Math.ceil(createContextSystemText(baseExample,true,[]).length/4)
+    const fixedTokens=Math.ceil(createContextSystemText(true,[]).length/4)
     for(const estimate of estimates){
       assert.equal(estimate.systemTokens+estimate.preflightTokens,fixedTokens)
       assert.equal(estimate.systemTokens+estimate.preflightTokens+estimate.conversationTokens,estimate.usedTokens)
@@ -505,7 +499,7 @@ test('upfront contracts and exec round-trip through both providers; approval set
     const normalCalls=calls.slice(), normalReceipts=receipts.slice(), normalHistory=history.slice()
     calls.length=0;receipts.length=0;requests.length=0;history.length=0
     let boundaries=0
-    await runCodeMode(provider==='compatible'?{...req,codeModeExample:baseExample,terminalEnabled:true}:{...req,model:'gpt-6.1-sol',codeModeExample:baseExample,terminalEnabled:true},16384,provider==='compatible',abort(),()=>{},dispatch,
+    await runCodeMode(provider==='compatible'?{...req,terminalEnabled:true}:{...req,model:'gpt-6.1-sol',terminalEnabled:true},16384,provider==='compatible',abort(),()=>{},dispatch,
       (r,s,e,step)=>provider==='compatible'?streamCustomChat(profile,model,r,s,e,transport,step):streamChat('fake',r,s,e,transport,step),
       async m=>history.splice(0,history.length,...m),async()=>{
         boundaries++

@@ -3,19 +3,18 @@ import { useEffect, useMemo, useState } from 'react'
 import type { ChatMessage } from '../components/chat/ChatMessages'
 import { chatContextMessages, quickConversationEstimate, type ContextEstimate } from '../shared/chatContext'
 import { contextPrefixEstimate } from '../shared/contextSystem'
-import type { CodeModeExample } from '../shared/codeModePrompt'
 
 const empty: readonly ChatMessage[] = []
 type Scope = {projectId:string;threadId:string;beforeTurnId?:string;sameProvider:boolean}
 
-export function useContextEstimate(conversationId: string | undefined, model: string, messages: readonly ChatMessage[] = empty, rawModel = model, example?: CodeModeExample,terminalEnabled=false,scope?:Scope): ContextEstimate {
+export function useContextEstimate(conversationId: string | undefined, model: string, messages: readonly ChatMessage[] = empty, rawModel = model, terminalEnabled=false,scope?:Scope): ContextEstimate {
   const latest = messages.at(-1)
   // A compacted projection stays active when changing providers; the full
   // visible transcript is no longer the provider context. The previous wire
   // estimate is the closest cross-provider preview until the next admission.
   const measured = (latest?.live?.status==='running'||scope?.sameProvider||latest?.live?.contextEstimate?.compacted) ? latest?.live?.contextEstimate : undefined
   const estimatedHistory = useMemo(() => measured ? 0 : quickConversationEstimate(chatContextMessages(messages)), [measured,messages,conversationId])
-  const fallback = useMemo(() => contextPrefixEstimate(example,terminalEnabled), [example,terminalEnabled])
+  const fallback = useMemo(() => contextPrefixEstimate(terminalEnabled), [terminalEnabled])
   const projectId=scope?.projectId,threadId=scope?.threadId,beforeTurnId=scope?.beforeTurnId
   const legacyHistory=!!latest?.live&&latest.live.status!=='running'&&!!scope?.sameProvider&&measured?.preflightTokens===undefined
   const previewKey=JSON.stringify([projectId,threadId,beforeTurnId,legacyHistory?latest?.live?.id:undefined])

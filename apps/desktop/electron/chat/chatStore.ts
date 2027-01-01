@@ -14,11 +14,10 @@ import type { AiRunEvent, AiTextMessage, AiContextEstimate, WorkspaceToolReceipt
 import type { FollowUpEntry, ChatStartRequest, ChatThreadMetadata, ChatThreadPatch, StoredChatMessage } from '../../src/shared/chatHistory'
 import { ChatAttachments, ChatAttachmentError, isAttachmentAlias } from './chatAttachments.ts'
 import { validateChatDraft } from './chatDraft.ts'
-import { codeModeExample, type CodeModeExample } from '../../src/shared/codeModePrompt.ts'
 import { spliceDraft, type ComposerDraft } from '../../src/shared/composerMentions.ts'
 import type { Snapshot, RollbackOperation, RollbackChange, RollbackSession } from '../ai/codeMode/rollback.ts'
 
-type ThreadRow = { example_json?: string | null; id: string; title: string; project_id: string; updated_at: number; profile_id: string; pinned: number; archived: number }
+type ThreadRow = { id: string; title: string; project_id: string; updated_at: number; profile_id: string; pinned: number; archived: number }
 type TurnRow = { activity_deferred?: number; reasoning_segments_json?: string | null; text_segments_json?: string | null; run_id: string; user_text: string; assistant_text: string; reasoning: string; model: string; status: 'running' | 'completed' | 'cancelled' | 'error'; started_at: number; thinking_at: number | null; text_at: number | null; finished_at: number | null; error: string | null; input_tokens: number | null; output_tokens: number | null; owner_pid: number; draft_json: string | null; draft_relative_text: string | null; tool_receipts_json: string | null; context_json: string | null }
 type RollbackSessionHeader = Omit<RollbackSession, 'changes' | 'draft'>
 export type RollbackSessionSummary = RollbackSessionHeader & { paths: Pick<RollbackChange, 'path' | 'root'>[]; draft?: ComposerDraft }
@@ -35,7 +34,7 @@ function rollbackDraft(raw: unknown): ComposerDraft | undefined {
   try { return raw ? validateChatDraft(JSON.parse(String(raw))) : undefined }
   catch { return undefined /* Optional draft damage never invalidates the actual journal. */ }
 }
-const metadata = (row: ThreadRow): ChatThreadMetadata => ({ id: row.id, title: row.title, projectId: row.project_id, updatedAt: row.updated_at, providerProfileId: row.profile_id, pinned: !!row.pinned, archived: !!row.archived, codeModeExample })
+const metadata = (row: ThreadRow): ChatThreadMetadata => ({ id: row.id, title: row.title, projectId: row.project_id, updatedAt: row.updated_at, providerProfileId: row.profile_id, pinned: !!row.pinned, archived: !!row.archived })
 const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch (error) { return (error as NodeJS.ErrnoException).code !== 'ESRCH' } }
 type ProviderTrace = { profileId:string; messages:ModelMessage[] }
 type CompactionState = { profileId:string; stepCount:number; rawPrefixHash:string; history:ModelMessage[] }
@@ -178,7 +177,8 @@ export class ChatStore {
         CREATE INDEX IF NOT EXISTS turns_thread_order ON turns(thread_id,seq);
         CREATE UNIQUE INDEX IF NOT EXISTS turns_one_running ON turns(thread_id) WHERE status='running';
       `)
-      if (!db.prepare('PRAGMA table_info(threads)').all().some(info => info.name === 'example_json')) db.exec('ALTER TABLE threads ADD COLUMN example_json TEXT')
+      // Older databases may still contain an unused primer column. Never read
+      // or write it; leave old database files intact rather than rebuilding them.
       if (version < 2) db.exec(`ALTER TABLE turns ADD COLUMN draft_json TEXT;
         ALTER TABLE turns ADD COLUMN replacement INTEGER NOT NULL DEFAULT 0;
         PRAGMA user_version=2;`)
@@ -290,12 +290,6 @@ export class ChatStore {
   async saveReadImage(threadId:string,bytes:Buffer,mediaType:string,signal?:AbortSignal){return this.attachments.saveRead(threadId,bytes,mediaType,signal)}
   async readReadImage(threadId:string,id:string,signal?:AbortSignal){return this.attachments.readSaved(threadId,id,signal)}
   async list() { const db = await this.db(); return (db.prepare('SELECT * FROM threads ORDER BY updated_at DESC').all() as ThreadRow[]).map(metadata) }
-  async threadExample(threadId: string): Promise<CodeModeExample> {
-    const db = await this.db()
-    const row = db.prepare('SELECT 1 FROM threads WHERE id=?').get(threadId)
-    if (!row) throw new Error('Thread not found.')
-    return codeModeExample
-  }
   async read(id: string, deferActivity = false): Promise<StoredChatMessage[]> {
     const db = await this.db()
     if (!db.prepare('SELECT id FROM threads WHERE id=?').get(id)) throw new Error('Thread not found.')
@@ -399,7 +393,6 @@ export class ChatStore {
     const replace = request.replace
     if (replace !== undefined && (!replace || typeof replace !== 'object' || typeof replace.turnId !== 'string' || !replace.turnId || replace.turnId.length > 200 || typeof replace.expectedTailId !== 'string' || !replace.expectedTailId || replace.expectedTailId.length > 200 || (replace.revertId !== undefined && (typeof replace.revertId !== 'string' || !replace.revertId || replace.revertId.length > 200)))) throw new Error('Invalid chat edit.')
     const db = await this.db(); const now = Date.now()
-    const newExample = codeModeExample
     signal?.throwIfAborted()
     return this.attachments.commit(request.threadId,this.attachmentAliases(draft),()=>{
     signal?.throwIfAborted()
@@ -428,8 +421,8 @@ export class ChatStore {
         db.prepare('DELETE FROM turns WHERE thread_id=? AND seq>=?').run(request.threadId,target.seq)
         if(finalizing&&pendingRevert) db.prepare('DELETE FROM code_reverts WHERE id=?').run(pendingRevert.id)
       }
-      if (!existing) db.prepare('INSERT INTO threads(id,title,project_id,profile_id,updated_at,example_json) VALUES(?,?,?,?,?,?)').run(request.threadId, request.title, request.projectId, request.profileId, now, JSON.stringify(newExample))
-      else db.prepare('UPDATE threads SET updated_at=?,profile_id=?,example_json=? WHERE id=?').run(now,request.profileId,JSON.stringify(codeModeExample),request.threadId)
+      if (!existing) db.prepare('INSERT INTO threads(id,title,project_id,profile_id,updated_at) VALUES(?,?,?,?,?)').run(request.threadId, request.title, request.projectId, request.profileId, now)
+      else db.prepare('UPDATE threads SET updated_at=?,profile_id=? WHERE id=?').run(now,request.profileId,request.threadId)
       if(request.followUpId){
         const row=db.prepare('SELECT entry_json,id FROM chat_followups WHERE thread_id=? ORDER BY position LIMIT 1').get(request.threadId)
         if(row?.id!==request.followUpId)throw new Error('The pending message order changed. Review the queue before resuming.')
@@ -817,14 +810,13 @@ export class ChatStore {
       const prefix = db.prepare('SELECT run_id,status FROM turns WHERE thread_id=? AND seq<=? ORDER BY seq').all(threadId,target.seq) as Pick<TurnRow,'run_id'|'status'>[]
       if (prefix.some(turn => turn.status === 'running')) throw new Error('Cannot branch an incomplete response.')
       const now = Date.now(), title = 'Branch · ' + source.title.slice(0,491)
-      const example = codeModeExample
-      db.prepare('INSERT INTO threads(id,title,project_id,profile_id,updated_at,example_json) VALUES(?,?,?,?,?,?)').run(id,title,source.project_id,source.profile_id,now,JSON.stringify(example))
+      db.prepare('INSERT INTO threads(id,title,project_id,profile_id,updated_at) VALUES(?,?,?,?,?)').run(id,title,source.project_id,source.profile_id,now)
       const copy = db.prepare(`INSERT INTO turns(run_id,thread_id,user_text,assistant_text,reasoning,model,status,owner_pid,started_at,thinking_at,text_at,finished_at,error,input_tokens,output_tokens,draft_json,draft_relative_text,replacement,provider_json,tool_receipts_json,context_json,reasoning_segments_json,text_segments_json,approval_option,preflight_json,compaction_json)
         SELECT ?,?,user_text,assistant_text,reasoning,model,status,owner_pid,started_at,thinking_at,text_at,finished_at,error,input_tokens,output_tokens,draft_json,draft_relative_text,0,provider_json,tool_receipts_json,context_json,reasoning_segments_json,text_segments_json,approval_option,preflight_json,compaction_json FROM turns WHERE run_id=? AND thread_id=?`)
       const copyArtifacts=db.prepare("INSERT INTO code_mutations(run_id,id,state,root,before_hash,after_hash,preview_json,owned) SELECT ?,id,state,root,before_hash,after_hash,preview_json,0 FROM code_mutations WHERE run_id=? AND state='applied'")
       for (const turn of prefix) { const runId=randomUUID();copy.run(runId,id,turn.run_id,threadId);copyArtifacts.run(runId,turn.run_id) }
       db.exec('COMMIT')
-      return {id,title,projectId:source.project_id,providerProfileId:source.profile_id,updatedAt:now,pinned:false,archived:false,codeModeExample:example}
+      return {id,title,projectId:source.project_id,providerProfileId:source.profile_id,updatedAt:now,pinned:false,archived:false}
     } catch (error) { db.exec('ROLLBACK'); await this.attachments.remove(id).catch(()=>undefined); throw error }
   }
   async deleteArchived(id: string) {

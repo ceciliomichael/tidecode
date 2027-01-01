@@ -4,7 +4,6 @@ import { workspaceNotifications } from '../shared/notifications'
 import { useNotificationMessage } from './useNotificationMessage'
 import type { ChatStartRequest, ChatThreadPatch, FollowUpEntry } from '../shared/chatHistory'
 import { defaultContextCompaction, type ContextCompactionSettings } from '../shared/contextCompaction'
-import { codeModeExample, type CodeModeExample } from '../shared/codeModePrompt'
 import { advanceReasoning, advanceAssistantText } from '../shared/reasoningTimeline'
 import { appendChatStreamDeltas, type ChatStreamDelta } from '../shared/chatStreaming'
 import { chatHistoryBytes, inactiveHistoryBudget } from '../shared/chatMemory'
@@ -23,7 +22,6 @@ export interface Conversation {
   updatedAt: number
   messages: ChatMessage[]
   providerProfileId?: string
-  codeModeExample?: CodeModeExample
   pinned: boolean
   archived: boolean
   loaded?: boolean
@@ -189,7 +187,6 @@ export function useConversations(initialProjects: ChatProject[], initialProjectI
   // Chat sidebar filters are not workspaces. An open thread owns its Editor context.
   const currentProjectId = active?.projectId ?? workspaceProjectId
 
-  const activeExample = codeModeExample
   const deck = editorTabs.decks[currentProjectId]
   const editorDraft = activeId ? editorTabs.draftFor(activeId) : { ...blankComposer, title: '' }
   const draftKey = editorView ? activeId ?? blankId : 'chat:' + (activeId ?? blankId)
@@ -490,7 +487,7 @@ export function useConversations(initialProjects: ChatProject[], initialProjectI
     if (!replace) {
       if (thread) setConversations(previous => previous.map(thread => thread.id === id ? { ...thread, updatedAt: now, messages: [...thread.messages, ...pair(text)] } : thread))
       else {
-        setConversations(previous => [{ id, title, projectId: currentProjectId, providerProfileId: profileId, codeModeExample: activeExample, updatedAt: now, messages: pair(text), loaded: true, pinned: false, archived: false }, ...previous])
+        setConversations(previous => [{ id, title, projectId: currentProjectId, providerProfileId: profileId, updatedAt: now, messages: pair(text), loaded: true, pinned: false, archived: false }, ...previous])
         if (editorView) { editorTabs.open(currentProjectId, id); editorTabs.updateDraft(id, { title: '' }) }
         setActiveId(id)
       }
@@ -503,7 +500,6 @@ export function useConversations(initialProjects: ChatProject[], initialProjectI
     return bridge.start({ id: runId, profileId, model, effort, threadId: id, projectId: targetProject, title, text, draft, replace, switchFromProfileId,approvalMode:queued?.approvalMode??approvalMode,serviceTier:queued?.serviceTier??serviceTier,contextCompaction:queued?.contextCompaction??contextCompaction,followUpId:queued?.id }).then(result => {
       if (!result.ok) return fail(result.message)
       const canonical = result.value.text
-      if (result.value.codeModeExample) setConversations(previous => previous.map(thread => thread.id === id ? { ...thread, codeModeExample: result.value.codeModeExample } : thread))
       if (switchFromProfileId) setConversations(previous => previous.map(thread => thread.id === id ? { ...thread, providerProfileId: profileId } : thread))
       if (replace) {
         setConversations(previous => previous.map(thread => {
@@ -602,7 +598,7 @@ export function useConversations(initialProjects: ChatProject[], initialProjectI
     currentProjectId,
     switchProject,
     setProjectId,
-    active, activeExample,
+    active,
     editorTabs: {
       ids: deck?.tabs ?? [],
       activeId: editorView ? activeId ?? undefined : undefined,

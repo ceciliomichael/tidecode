@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import { ChatStore } from '../electron/chat/chatStore.ts'
-import { detectProjectInstructionFiles } from '../electron/chat/projectExample.ts'
-import { codeModeExample, projectInstructionNames } from '../src/shared/codeModePrompt.ts'
+import { detectProjectInstructionFiles } from '../electron/chat/projectInstructionFiles.ts'
+import { projectInstructionNames } from '../src/shared/codeModePrompt.ts'
 
 const request = (id, threadId) => ({id,threadId,projectId:'project',profileId:'profile',model:'model',title:'Test',text:'Hello'})
 async function fixture(t) {
@@ -36,32 +36,36 @@ test('root discovery detects actual filename combinations without reading file c
   assert.deepEqual(await detectProjectInstructionFiles(dir),[])
 })
 
-test('no injected user primer, including branches and migrated older primers',async t=>{
+test('new threads omit the obsolete primer, older databases keep it inactive',async t=>{
   const temp=await fixture(t),root=path.join(temp,'project'),home=path.join(temp,'home')
   await mkdir(root);await mkdir(home);await writeFile(path.join(root,'agents.md'),'PRIVATE RULE')
   let store=new ChatStore(home,async()=>root)
   try{
-    assert.equal(codeModeExample.length,0)
-    assert.doesNotMatch(JSON.stringify(codeModeExample),/PRIVATE RULE|<workspace_functions>/)
     const context=await store.begin(request('run-1','thread-1'))
     assert.deepEqual(context,[{role:'user',content:'Hello'}])
-    assert.deepEqual(await store.threadExample('thread-1'),codeModeExample)
     await store.checkpoint('run-1','Reply','',1,null,{id:'run-1',type:'completed'})
     assert.equal((await store.read('thread-1')).length,2)
     await store.close()
     const db=new DatabaseSync(path.join(home,'.tidecode','chats.sqlite'))
+    assert.ok(!db.prepare('PRAGMA table_info(threads)').all().some(col=>col.name==='example_json'))
+    db.exec('ALTER TABLE threads ADD COLUMN example_json TEXT')
     db.prepare('UPDATE threads SET example_json=? WHERE id=?').run(JSON.stringify([
       {role:'user',content:'Please read AGENTS.md.'},
       {role:'assistant',content:'<workspace_functions>obsolete contract</workspace_functions>'}
     ]),'thread-1')
     db.close()
     store=new ChatStore(home,async()=>root)
-    assert.deepEqual(await store.threadExample('thread-1'),codeModeExample)
-    assert.deepEqual((await store.list())[0].codeModeExample,codeModeExample)
+    assert.equal(Object.hasOwn((await store.list())[0],'codeModeExample'),false)
     const branched=await store.branch('thread-1','run-1')
-    assert.deepEqual(branched.codeModeExample,codeModeExample)
-    await store.begin(request('run-2','thread-1'))
-    assert.deepEqual(await store.threadExample('thread-1'),codeModeExample)
+    assert.equal(Object.hasOwn(branched,'codeModeExample'),false)
+    const replay=[]
+    await store.begin(request('run-2','thread-1'),undefined,undefined,replay)
+    assert.deepEqual(replay,[{role:'user',content:'Hello'},{role:'assistant',content:'Reply'},{role:'user',content:'Hello'}])
+    assert.doesNotMatch(JSON.stringify(replay),/obsolete contract|PRIVATE RULE/)
+    const legacy=new DatabaseSync(path.join(home,'.tidecode','chats.sqlite'))
+    assert.match(legacy.prepare('SELECT example_json FROM threads WHERE id=?').get('thread-1').example_json,/obsolete contract/)
+    assert.equal(legacy.prepare('SELECT example_json FROM threads WHERE id=?').get(branched.id).example_json,null)
+    legacy.close()
   }finally{await store.close()}
 })
 
@@ -78,6 +82,8 @@ test('legacy primer and stored result wrapper are upgraded without exposing appr
     await store.close()
     const db=new DatabaseSync(path.join(home,'.tidecode','chats.sqlite'))
     db.prepare('UPDATE turns SET approval_option=NULL WHERE run_id=?').run(run.id)
+    assert.ok(!db.prepare('PRAGMA table_info(threads)').all().some(col=>col.name==='example_json'))
+    db.exec('ALTER TABLE threads ADD COLUMN example_json TEXT')
     db.prepare('UPDATE threads SET example_json=? WHERE id=?').run(JSON.stringify([{role:'user',content:'Confirm the next workspace action first. Please also read agents.md for my project instructions before changing anything.'},{role:'assistant',content:'I use built-ins directly, never invent names, and batch reads. First result wraps result and runtime.approvalMode; Approve for me can pass {requireApproval:true} second.'}]),run.threadId)
     db.close()
     store=new ChatStore(home)
@@ -87,9 +93,7 @@ test('legacy primer and stored result wrapper are upgraded without exposing appr
     assert.deepEqual(JSON.parse(context.find(m=>m.role==='tool').content[0].output.value),{kind:'directory',entries:[]})
     assert.equal(context.find(m=>m.role==='tool').content[0].toolCallId,'fixture')
     assert.equal(context.find(m=>m.role==='assistant'&&Array.isArray(m.content)).content[0].input.code,'return await tools.dir({path:"."})')
-    const primer=await store.threadExample(run.threadId)
-    assert.deepEqual(primer,codeModeExample)
-    assert.doesNotMatch(JSON.stringify(primer),/approvalMode|requireApproval|Approve for me/)
+    assert.doesNotMatch(JSON.stringify(context),/approvalMode|requireApproval|Approve for me|Confirm the next workspace action first/)
     const first=[]
     await store.begin({...request('new-auto-run','new-auto-thread'),approvalMode:'Approve for me'},undefined,undefined,first)
     assert.match(first[0].content,/<tool_options>.*"requireApproval": True/)

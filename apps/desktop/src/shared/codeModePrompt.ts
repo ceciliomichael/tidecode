@@ -42,8 +42,5 @@ export const codeModeToolDefinitions = [
   { name: codeModeToolName, description: execDescription, parameters: execInputSchema },
 ] as const
 
-// No user-role primer. Built-in discovery and nonempty project instructions
-// arrive as actual hidden preflight results.
-export type CodeModeExample = readonly { role: 'user'; content: string }[]
+// Built-in discovery and nonempty root instructions arrive through hidden preflight.
 export const projectInstructionNames = ['AGENTS.md'] as const
-export const codeModeExample:CodeModeExample = []

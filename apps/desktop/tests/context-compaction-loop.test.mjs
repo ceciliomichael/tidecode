@@ -4,6 +4,7 @@ import {registerHooks} from 'node:module'
 import path from 'node:path'
 registerHooks({resolve(specifier,context,next){try{return next(specifier,context)}catch(error){if(error.code==='ERR_MODULE_NOT_FOUND'&&specifier.startsWith('.')&&!path.extname(specifier))return next(specifier+'.ts',context);throw error}}})
 const {planCompaction,summaryMessage,isSummary}=await import('../electron/ai/codeMode/compaction.ts')
+const {materializeReadImages}=await import('../electron/ai/codeMode/visionTransport.ts')
 const {runCodeMode}=await import('./legacy-code-mode-fixture.mjs')
 const {defaultContextCompaction:defaults}=await import('../src/shared/contextCompaction.ts')
 const user=content=>({role:'user',content}),assistant=content=>({role:'assistant',content})
@@ -51,9 +52,9 @@ test('malformed or incomplete tool chains cannot be compacted',()=>{
 
 function fixture({history,summarize,signal,save,stepBody,settingsOverride}={}){
  const current=user('Current prompt')
- const prefix=[user('primer'),assistant('ack')]
+ const prefix=batch('call_tidecode_preflight_0','workspace rule')
  const raw=[],sends=[],events=[],checkpoints=[]
- const request={id:'fixture',messages:[current],codeModeExample:prefix,codeModePreflight:[],codeModeHistory:history??[user('Earlier'),assistant('original old '.repeat(1500)),current]}
+ const request={id:'fixture',messages:[current],codeModePreflight:prefix,codeModeHistory:history??[user('Earlier'),assistant('original old '.repeat(1500)),current]}
  const stream=async(_request,_signal,_emit,step)=>{
    const body=await step.admit(JSON.stringify({messages:step.messages,max_tokens:65536}))
    sends.push(JSON.parse(body))
@@ -71,7 +72,7 @@ test('admission retries only before transport and saves actual projection, never
  await f.run
  assert.equal(summaries,1)
  assert.equal(f.sends.length,1)
- assert.deepEqual(f.sends[0].messages.slice(0,2),f.prefix)
+ assert.deepEqual(f.sends[0].messages.slice(0,2),(await materializeReadImages(f.prefix,true,undefined,new AbortController().signal)).messages)
  assert.doesNotMatch(JSON.stringify(f.sends[0].messages),/original old/)
  assert.equal(f.sends[0].messages.filter(m=>m.role==='user'&&m.content==='Current prompt').length,1)
  assert.equal(f.checkpoints.length,1)

@@ -1,12 +1,11 @@
 import type { AiResult, ServiceTier } from './ai'
 import type { ComposerDraft } from './composerMentions'
-import type { CodeModeExample } from './codeModePrompt'
 
 export const attachmentByteLimit = 8 * 1024 * 1024
 export interface ChatAttachment { path: string; name: string; kind: 'file'; mediaType: string }
 
 export interface ChatThreadMetadata {
-  id: string; title: string; projectId: string; updatedAt: number; providerProfileId: string; pinned: boolean; archived: boolean; codeModeExample?: CodeModeExample
+  id: string; title: string; projectId: string; updatedAt: number; providerProfileId: string; pinned: boolean; archived: boolean
 }
 export interface SavedChatActivity { reasoning: string; reasoningSegments?: import('./reasoningTimeline').ReasoningSegment[]; toolReceipts?: import('./ai').WorkspaceToolReceipt[] }
 export interface StoredChatMessage {

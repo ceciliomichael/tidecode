@@ -7,7 +7,7 @@ import { builtinCatalogPreflight, preflightDescribeHint } from '../../../src/sha
 import type { CodeModeDispatch } from './registry.ts'
 import { executeConfiguredCodeMode } from './executor.ts'
 
-export type PreflightCall = ({toolName:typeof codeModeToolName;input:CodeModeInput}|{toolName:"describe";input:{name:string}}|{toolName:"find_tools";input:{category:string;limit:number}})&{result:unknown}
+export type PreflightCall = {toolName:typeof codeModeToolName;input:CodeModeInput;result:unknown}
 
 export function previewListPreflight(terminalEnabled:boolean,skillsEnabled=false):PreflightCall[]{
   return builtinCatalogPreflight(terminalEnabled,skillsEnabled)

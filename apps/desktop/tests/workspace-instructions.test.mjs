@@ -6,7 +6,6 @@ import path from 'node:path'
 import {registerHooks} from 'node:module'
 registerHooks({resolve(specifier,context,next){try{return next(specifier,context)}catch(error){if(error.code==='ERR_MODULE_NOT_FOUND'&&specifier.startsWith('.')&&!path.extname(specifier))return next(specifier+'.ts',context);throw error}}})
 const {WorkspaceInstructionCache}=await import('../electron/ai/codeMode/workspaceInstructions.ts')
-const {codeModeExample}=await import('../src/shared/codeModePrompt.ts')
 const {preflightMessages}=await import('../electron/ai/codeMode/preflight.ts')
 const signal=()=>new AbortController().signal
 async function fixture(t){
@@ -37,7 +36,7 @@ test('automatic read actually loads every root instruction, caches only unchange
   assert.notEqual((await cache.read('b',dir,signal()))[0],changed[0],'Each chat owns its cached read')
   assert.deepEqual(await cache.read('b',null,signal()),[],'Unbound chat never gets workspace contents')
 })
-test('preflight respects actual files and aborts; matched hidden read results never enter the primer',async t=>{
+test('preflight respects actual files and aborts; matched hidden read results use the provider tool protocol',async t=>{
   const dir=await fixture(t),root=path.join(dir,'root')
   await mkdir(root);await mkdir(path.join(root,'AGENTS.md'))
   await writeFile(path.join(dir,'outside.md'),'OUTSIDE PRIVATE')
@@ -56,7 +55,6 @@ test('preflight respects actual files and aborts; matched hidden read results ne
   assert.equal(paired[0].content[0].toolCallId,paired[1].content[0].toolCallId)
   assert.match(paired[1].content[0].output.value,/CURRENT RULE/)
   assert.doesNotMatch(JSON.stringify(paired),/OUTSIDE PRIVATE|IGNORED RULE/)
-  assert.doesNotMatch(JSON.stringify(codeModeExample),/CURRENT RULE|INSTRUCTIONS.md/)
 })
 
 test('static preview built-in catalog equals real guarded registry results',async()=>{

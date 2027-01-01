@@ -1,7 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { jsonSchema, tool, type ModelMessage, type ToolResultPart } from 'ai'
 import type { AiContextEstimate, AiRunEvent, AiRunRequest } from '../../../src/shared/ai.ts'
-import { codeModeExample, codeModePrompt, codeModeToolName, execDescription, execInputSchema, type CodeModeInput } from '../../../src/shared/codeModePrompt.ts'
+import { codeModePrompt, codeModeToolName, execDescription, execInputSchema, type CodeModeInput } from '../../../src/shared/codeModePrompt.ts'
 import { executeConfiguredCodeMode } from './executor.ts'
 import { DeferredOperation } from './approval.ts'
 import { estimateTokens, tokensForCharacters } from '../../../src/shared/tokenEstimate.ts'
@@ -77,12 +77,11 @@ export async function runCodeMode(request: AiRunRequest, contextWindow: number, 
   // before transmission. All providers budget in the same units as the meter.
   const margin = 256
   const minimumOutput = 256
-  const example = request.codeModeExample ?? codeModeExample
   const preflight=request.codeModePreflight??[]
   const formattedPreflight=(await materializeReadImages(preflight,custom&&!options?.multipartToolImages,undefined,signal)).messages
-  const prefixEstimate=contextPrefixEstimate(example,request.terminalEnabled,formattedPreflight)
+  const prefixEstimate=contextPrefixEstimate(request.terminalEnabled,formattedPreflight)
   const systemTokens=prefixEstimate.systemTokens+prefixEstimate.preflightTokens
-  const prefix:ModelMessage[]=[...example,...preflight]
+  const prefix:ModelMessage[]=[...preflight]
   const messages: ModelMessage[] = [...prefix, ...(request.codeModeHistory ?? request.messages)]
   const compaction=options?.compaction?.settings.enabled?options.compaction:undefined
   const currentUser=[...request.messages].reverse().find(message=>message.role==='user')?.content

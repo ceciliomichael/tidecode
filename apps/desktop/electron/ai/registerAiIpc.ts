@@ -240,7 +240,7 @@ export function registerAiIpc(rendererUrl: string, history: ChatStore, rootForPr
       signal.throwIfAborted()
       const {materializeReadImages,replayHistorySize}=await import('./codeMode/visionTransport')
       const formatted=await materializeReadImages(preflight,false,undefined,signal)
-      const prefix=contextPrefixEstimate(undefined,terminalEnabled,formatted.messages)
+      const prefix=contextPrefixEstimate(terminalEnabled,formatted.messages)
       if(!includeHistory)return prefix
       let characters=0,imageTokens=0
       const replay=await history.providerHistoryPreview(threadId,projectId,beforeTurnId as string|undefined,messages=>{
@@ -738,7 +738,7 @@ export function registerAiIpc(rendererUrl: string, history: ChatStore, rootForPr
     try { messages = await prepare }
     catch (error) { cleanup(); throw error }
     finally { pendingStarts.delete(prepare) }
-    const request: AiRunRequest = { id: start.id, profileId: start.profileId, model: start.model, effort: start.effort, serviceTier: start.serviceTier, messages, codeModeHistory, terminalEnabled:process.platform==='win32', codeModeExample: await history.threadExample(start.threadId) }
+    const request: AiRunRequest = { id: start.id, profileId: start.profileId, model: start.model, effort: start.effort, serviceTier: start.serviceTier, messages, codeModeHistory, terminalEnabled:process.platform==='win32' }
     const deliver = (part: AiRunEvent) => { if (!owner.isDestroyed() && owner.mainFrame.url === url) owner.send('tidecode:ai:run-event', part) }
     let contextEstimate: AiContextEstimate | undefined
     const retainedMutationLabels:string[]=[]
@@ -962,7 +962,7 @@ export function registerAiIpc(rendererUrl: string, history: ChatStore, rootForPr
       } finally { cleanup() }
     })()
     pendingRuns.add(task); void task.finally(() => pendingRuns.delete(task)).catch(() => undefined)
-    return { text: canonicalText, codeModeExample: request.codeModeExample }
+    return { text: canonicalText }
   })
   handle('cancel', async (event, id, withdrawEmpty) => {
     if (withdrawEmpty !== undefined && typeof withdrawEmpty !== 'boolean' && withdrawEmpty !== 'before-output') throw new Error('Invalid cancellation.')

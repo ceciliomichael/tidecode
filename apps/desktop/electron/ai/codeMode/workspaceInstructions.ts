@@ -1,6 +1,6 @@
 import { codeModeToolCall } from '../../../src/shared/pythonToolExamples.ts'
 import type { Stats } from 'node:fs'
-import { detectProjectInstructionFiles } from '../../chat/projectExample.ts'
+import { detectProjectInstructionFiles } from '../../chat/projectInstructionFiles.ts'
 import { inspectProjectTarget, WorkspaceAccessError } from '../../projects/projectFilesystem.ts'
 import { protectControlRead } from './locations.ts'
 import { createReadOnlyRegistry } from './registry.ts'
