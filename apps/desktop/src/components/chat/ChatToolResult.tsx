@@ -28,7 +28,7 @@ export type ToolResult =
   | { kind:'skill-loaded'; name:string;path:string;instructions:string }
   | { kind: 'list'; path: string; entries: string[]; lineCounts?: Record<string,number>; limited?: boolean }
   | { kind: 'read'; path: string; startLine: number; endLine: number; text: string }
-  | { kind: 'image'; path: string; mediaType: string; width?: number; height?: number; byteLength: number }
+  | { kind: 'image'; path: string; mediaType: string; width?: number; height?: number; byteLength: number; original?:{mediaType:string;width:number;height:number;byteLength:number} }
   | { kind: 'search'; summary: string; matches: { path: string; line?: number; text?: string }[] }
   | { kind: 'diff'; summary: string; file: PreviewFileDiff; addedLines: number; removedLines: number }
   | ({ kind: 'delete'; summary: string; path: string } &
@@ -96,6 +96,7 @@ export function ChatToolResult({ result, rejected = false, completed = false, on
   if (result.kind === 'image') return <div className={styles.result} aria-label="Image read result">
     <code>{result.path}</code>
     <p>Image read · {result.mediaType.replace('image/', '').toUpperCase()}{result.width && result.height ? ' · '+result.width+' × '+result.height : ''} · {Math.max(1,Math.round(result.byteLength/1024))} KB</p>
+    {result.original&&<p>Normalized preview; original {result.original.width} x {result.original.height} · {result.original.mediaType.replace('image/','').toUpperCase()} · {Math.round(result.original.byteLength/1024)} KB. Source unchanged.</p>}
   </div>
 
   if (result.kind === 'delete') {

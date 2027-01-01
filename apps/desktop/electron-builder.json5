@@ -3,7 +3,7 @@
   "$schema": "https://raw.githubusercontent.com/electron-userland/electron-builder/master/packages/app-builder-lib/scheme.json",
   "appId": "com.tidecode.app",
   "asar": true,
-  "asarUnpack": ["**/node_modules/node-pty/**/*", "**/node_modules/uiohook-napi/**/*", "**/node_modules/@vscode/ripgrep-*/bin/**/*"],
+  "asarUnpack": ["**/node_modules/node-pty/**/*", "**/node_modules/uiohook-napi/**/*", "**/node_modules/@vscode/ripgrep-*/bin/**/*", "**/node_modules/sharp/**/*", "**/node_modules/@img/**/*"],
   // node-pty uses Node-API prebuilds. A rebuild clears the ConPTY helpers installed by its package script.
   "npmRebuild": false,
   "productName": "TideCode",

@@ -23,7 +23,7 @@ import { excludedSearchDirectory } from '../../projects/searchExclusions.ts'
 
 import { projectReference, location, absoluteToolPath, protectedMutationPath, protectControlRead, publicPath } from './locations.ts'
 export { projectReference } from './locations.ts'
-import { ImageRead, visionMediaType, maxImageBytes } from './imageRead.ts'
+import { ImageRead, visionMediaType, maxImageSourceBytes, readLocalImage } from './imageRead.ts'
 import { withLineCounts } from './listLineCounts.ts'
 
 export interface WorkspaceMutationPolicy {
@@ -108,9 +108,10 @@ async function read(root: string, args: Record<string, unknown>, signal: AbortSi
   const mediaType=visionMediaType(relative)
   if(mediaType) {
     if(args.startLine!==undefined||args.lineCount!==undefined)fail('Image reads require only path, not line ranges.')
-    const {bytes}=await readProjectBytes(root,relative,maxImageBytes)
+    if(info.size>maxImageSourceBytes)fail('Image exceeds the 32 MiB source limit.')
+    const {bytes}=await readProjectBytes(root,relative,maxImageSourceBytes)
     signal.throwIfAborted()
-    return new ImageRead((aliasDisplay??publicPath(root,relative,external)),bytes,mediaType)
+    return readLocalImage((aliasDisplay??publicPath(root,relative,external)),bytes,mediaType,signal)
   }
   const startLine = integer(args.startLine, 1, 2_000_000)
   const lineCount = integer(args.lineCount, 80, 500)

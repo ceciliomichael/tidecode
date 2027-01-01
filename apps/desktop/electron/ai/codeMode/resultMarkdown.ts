@@ -152,8 +152,8 @@ function format(value: unknown, depth = 0): string {
       '',fenced(value.text)
     ])
   }
-  if (value.kind==='image'&&hasOnly(value,['kind','path','mediaType','width','height','byteLength'])) {
-    return rendered('## Image read',fields(value,['path','mediaType','width','height']))
+  if (value.kind==='image'&&hasOnly(value,['kind','path','mediaType','width','height','byteLength','original'])) {
+    return rendered('## Image read',[...fields(value,['path','mediaType','width','height']),...(record(value.original)?[field('original',value.original),'Normalized still preview for vision; source file unchanged. Fine detail, metadata or animation frames may be omitted.']:[])])
   }
   if (Array.isArray(value.matches)&&typeof value.limited==='boolean'&&hasOnly(value,['matches','limited'])&&
       value.matches.every(entry=>record(entry)&&typeof entry.path==='string'&&hasOnly(entry,['path','line','column','text']))) {

@@ -1,11 +1,12 @@
 const test=require('node:test')
 const assert=require('node:assert/strict')
 const {registerHooks}=require('node:module')
-const {mkdtemp,writeFile,realpath,rm}=require('node:fs/promises')
+const {mkdtemp,writeFile,readFile,realpath,rm,truncate}=require('node:fs/promises')
 const {tmpdir}=require('node:os')
 const path=require('node:path')
 const {createHash,randomBytes}=require('node:crypto')
 const {deflateSync}=require('node:zlib')
+const sharp=require('sharp')
 registerHooks({resolve(specifier, context, next){
   try{return next(specifier,context)}catch(error){
     if(error.code==='ERR_MODULE_NOT_FOUND'&&specifier.startsWith('.')&&!path.extname(specifier))return next(specifier+'.ts',context)
@@ -49,7 +50,7 @@ function storageFixture(){
   const snapshots=new Map()
   return {
     snapshots,
-    saveImage:async(bytes,mediaType,signal)=>{signal.throwIfAborted();const id=createHash('sha256').update(bytes).digest('hex')+'.png';snapshots.set(id,{bytes:Buffer.from(bytes),mediaType});return id},
+    saveImage:async(bytes,mediaType,signal)=>{signal.throwIfAborted();const id=createHash('sha256').update(bytes).digest('hex')+'.'+({'image/png':'png','image/jpeg':'jpg','image/gif':'gif','image/webp':'webp'}[mediaType]);snapshots.set(id,{bytes:Buffer.from(bytes),mediaType});return id},
     readImage:async(id,signal)=>{signal.throwIfAborted();const item=snapshots.get(id);if(!item)throw Error('Not this chat');return item}
   }
 }
@@ -141,4 +142,56 @@ test('both provider adapters send exact pixels only after matched read results, 
     await assert.rejects(runCodeMode(continuation,16384,isCustom,signal(),()=>{},dispatch,continueStream,undefined,undefined,storageFixture()),/saved image tool result is unavailable/i)
     assert.equal(resumed,1,'Cross-chat or missing snapshot fails before sending to provider.')
   }
+})
+
+
+test('oversized local PNG and JPEG retain source metadata while replay uses bounded normalized immutable pixels',async t=>{
+  const root=await fixture(t)
+  const [{createWorkspaceRegistry},{executeCodeMode},{ImageRead,maxImageBytes},{materializeReadImages,snapshotReadImage}]=await Promise.all([
+    registry,executor,import('../electron/ai/codeMode/imageRead.ts'),import('../electron/ai/codeMode/visionTransport.ts')])
+  const width=3200,height=2400,raw=randomBytes(width*height*3)
+  const assets=[
+    {path:'oversized.png',mediaType:'image/png',bytes:await sharp(raw,{raw:{width,height,channels:3}}).png().toBuffer()},
+    {path:'oversized.jpg',mediaType:'image/jpeg',bytes:await sharp(raw,{raw:{width,height,channels:3}}).jpeg({quality:100,chromaSubsampling:'4:4:4'}).toBuffer()}
+  ]
+  const receipts=[]
+  const {dispatch}=createWorkspaceRegistry(async()=>root,async r=>receipts.push(r))
+  const storage=storageFixture()
+  for(const item of assets){
+    assert.ok(item.bytes.length>maxImageBytes,'Real fixture exceeds former 8 MiB limit.')
+    const file=path.join(root,item.path)
+    await writeFile(file,item.bytes)
+    const result=await dispatch('read',{path:item.path},signal())
+    assert.ok(result instanceof ImageRead)
+    assert.equal(result.metadata.mediaType,'image/webp')
+    assert.deepEqual(result.metadata.original,{mediaType:item.mediaType,width,height,byteLength:item.bytes.length})
+    assert.ok(result.bytes.length<=maxImageBytes&&result.bytes.length>0)
+    const meta=await sharp(result.bytes).metadata()
+    assert.equal(meta.width,result.metadata.width);assert.equal(meta.height,result.metadata.height)
+    assert.equal(meta.format,'webp')
+    assert.equal(createHash('sha256').update(await readFile(file)).digest('hex'),createHash('sha256').update(item.bytes).digest('hex'))
+    assert.deepEqual(receipts.at(-1).original,result.metadata.original)
+    // Guest receives only metadata, not the preview buffer or source bytes.
+    assert.ok(!JSON.stringify(result).includes(result.bytes.toString('base64')))
+    const reference=await snapshotReadImage(result,storage,signal())
+    assert.deepEqual(reference.original,result.metadata.original)
+    const tool={role:'tool',content:[{type:'tool-result',toolName:'exec',toolCallId:'normalized-image',output:{type:'text',value:JSON.stringify(result)},providerOptions:{tidecode:{readImages:[reference]}}}]}
+    const originalSnapshot=Buffer.from(result.bytes)
+    await writeFile(file,'changed after snapshot')
+    for(const compatible of [false,true]){
+      const materialized=await materializeReadImages([tool],compatible,storage,signal())
+      const output=materialized.messages[0].content[0].output
+      const text=compatible?output.value:output.value[0].text
+      assert.match(text,/Normalized still preview/)
+      assert.match(text,/original:/)
+      const part=compatible?materialized.messages[1].content[1]:output.value[1]
+      assert.equal(part.mediaType,'image/webp');assert.ok(part.filename.endsWith('.webp'))
+      assert.deepEqual(part.data.data,originalSnapshot)
+    }
+  }
+  await writeFile(path.join(root,'too-large.jpg'),'')
+  await truncate(path.join(root,'too-large.jpg'),32*1024*1024+1)
+  const oversized=await executeCodeMode('return await tools.read({path:"too-large.jpg"})',dispatch,signal())
+  assert.equal(oversized.status,'error')
+  assert.match(oversized.message,/32 MiB source limit/)
 })
