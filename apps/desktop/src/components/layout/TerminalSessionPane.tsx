@@ -104,6 +104,62 @@ export function TerminalSessionPane({ id, tabId, projectId, visible, focusOnShow
         workspaceNotifications.publish({ source: 'Terminal', severity: 'warning', message, scope: projectId })
       }
 
+      // xterm's selection lives in its buffer, not in the browser's DOM.
+      // Match V1: Ctrl+C copies a selection, otherwise it remains shell Ctrl+C;
+      // right-click copies and clears a selection, or pastes without one.
+      function nativeSelection() {
+        const selection = element.ownerDocument.getSelection()
+        return selection && !selection.isCollapsed && selection.anchorNode && selection.focusNode &&
+          element.contains(selection.anchorNode) && element.contains(selection.focusNode) ? selection : undefined
+      }
+      function selectedText() { return emulator.getSelection() || nativeSelection()?.toString() || '' }
+      function clearSelection() {
+        emulator.clearSelection()
+        nativeSelection()?.removeAllRanges()
+      }
+      async function copySelection(text: string, clear: boolean) {
+        try {
+          await navigator.clipboard.writeText(text)
+          if (clear && live && selectedText() === text) clearSelection()
+        } catch { reportInputIssue('Terminal text could not be copied.') }
+      }
+      async function pasteClipboard() {
+        const target = session
+        if (!target || !live || !acceptsInput()) return
+        try {
+          const text = await navigator.clipboard.readText()
+          if (text && live && session === target && acceptsInput() && element.contains(document.activeElement)) {
+            emulator.paste(text)
+          }
+        } catch { reportInputIssue('Terminal clipboard could not be read.') }
+      }
+      function contextMenu(event: MouseEvent) {
+        event.preventDefault()
+        event.stopPropagation()
+        if (!live || !acceptsInput()) return
+        const text = selectedText()
+        emulator.focus()
+        if (text) void copySelection(text, true)
+        else void pasteClipboard()
+      }
+      element.addEventListener('contextmenu', contextMenu, true)
+      emulator.attachCustomKeyEventHandler(event => {
+        const modifier = event.ctrlKey || event.metaKey
+        const key = event.key.toLowerCase()
+        const copy = modifier && !event.altKey && key === 'c'
+        const paste = !event.altKey && ((modifier && key === 'v') || (event.shiftKey && key === 'insert'))
+        const text = copy ? selectedText() : ''
+        // Don't send Ctrl+Shift+C (copy-only) to the shell, even without a selection.
+        if (!paste && !(copy && (text || event.shiftKey || event.metaKey))) return true
+        event.preventDefault()
+        event.stopPropagation()
+        if (event.type === 'keydown' && !event.repeat && live && acceptsInput()) {
+          if (copy && text) void copySelection(text, false)
+          else if (paste) void pasteClipboard()
+        }
+        return false
+      })
+
       async function sendInput() {
         if (!bridge || !session || busy) return
         busy = true
@@ -137,6 +193,7 @@ export function TerminalSessionPane({ id, tabId, projectId, visible, focusOnShow
           return
         }
         setInputIssue(undefined)
+        clearSelection()
         queuedInput += data
         void sendInput()
       })
@@ -176,6 +233,7 @@ export function TerminalSessionPane({ id, tabId, projectId, visible, focusOnShow
       }
       watchLayout.current(acceptsInput())
       terminalCleanup = () => {
+        element.removeEventListener('contextmenu', contextMenu, true)
         input.dispose()
         stopUpdates?.()
         watchLayout.current = null

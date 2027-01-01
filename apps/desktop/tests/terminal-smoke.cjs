@@ -7,6 +7,7 @@ const { execFile, execFileSync } = require('node:child_process')
 const { promisify } = require('node:util')
 const profileTerminals = process.argv.includes('--profile-terminals')
 const linkOnly = process.argv.includes('--links-only')
+const clipboardOnly = process.argv.includes('--clipboard-only')
 const adaptiveDockOnly = process.argv.includes('--adaptive-dock-only')
 const externalLinks = []
 if (linkOnly) shell.openExternal = async target => { externalLinks.push(target) }
@@ -685,6 +686,64 @@ async function run() {
 
   await command("function prompt { 'TIDE' + '> ' }")
   await output('TIDE> ')
+  // Exercise real keyboard/pointer events and the actual xterm selection manager.
+  // Stub only the browser clipboard in this isolated renderer: never replace or
+  // read the user's system clipboard during an automated test.
+  await js(() => {
+    window.fixtureClipboard = { writes: [], read: '', reads: 0 }
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: {
+      writeText: async text => { window.fixtureClipboard.writes.push(text) },
+      readText: async () => { window.fixtureClipboard.reads++; return window.fixtureClipboard.read },
+    } })
+  })
+  const marker = 'TIDECOPYVALUE'
+  await command("Write-Output ('TIDECOPY' + 'VALUE')")
+  await output(marker)
+  const markerPoint = async () => js((pane, text) => {
+    const row = [...document.querySelectorAll(pane + ' .xterm-rows > div')].find(line => line.textContent.includes(text))
+    if (!row) return null
+    let remaining = row.textContent.indexOf(text) + 2
+    const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT)
+    while (walker.nextNode()) {
+      const node = walker.currentNode
+      if (remaining >= node.length) { remaining -= node.length; continue }
+      const range = document.createRange()
+      range.setStart(node, remaining)
+      range.setEnd(node, remaining + 1)
+      const box = range.getBoundingClientRect()
+      return { x: box.x + box.width / 2, y: box.y + box.height / 2 }
+    }
+    return null
+  }, activePane, marker)
+  const mouse = (type, point, button, buttons, clickCount) => win.webContents.debugger.sendCommand('Input.dispatchMouseEvent',
+    { type, ...point, button, buttons, clickCount })
+  const point = await markerPoint()
+  assert.ok(point, 'Copy marker must be visible')
+  await mouse('mousePressed', point, 'left', 1, 1)
+  await mouse('mouseReleased', point, 'left', 0, 1)
+  await mouse('mousePressed', point, 'left', 1, 2)
+  await mouse('mouseReleased', point, 'left', 0, 2)
+  await key('c', 'KeyC', 67, 2)
+  await waitFor(() => js(() => window.fixtureClipboard.writes[0] === 'TIDECOPYVALUE'), 'Ctrl+C must copy xterm selection')
+  assert.equal(interrupts, 0, 'Selected Ctrl+C must not send SIGINT')
+  await mouse('mousePressed', point, 'right', 2, 1)
+  await mouse('mouseReleased', point, 'right', 0, 1)
+  await waitFor(() => js(() => window.fixtureClipboard.writes[1] === 'TIDECOPYVALUE'), 'Right-click must copy the same selection')
+  assert.equal(await js(() => window.fixtureClipboard.reads), 0, 'Right-click selection must not paste')
+  await js(() => { window.fixtureClipboard.read = "Write-Output ('TIDE_' + 'RIGHT_PASTE')" })
+  await mouse('mousePressed', point, 'right', 2, 1)
+  await mouse('mouseReleased', point, 'right', 0, 1)
+  await waitFor(() => js(() => window.fixtureClipboard.reads === 1), 'Right-click with no selection must paste')
+  await wait(150)
+  await key('Enter', 'Enter', 13)
+  await output('TIDE_RIGHT_PASTE')
+  await js(() => { window.fixtureClipboard.read = "Write-Output ('TIDE_' + 'KEY_PASTE')" })
+  await key('v', 'KeyV', 86, 2)
+  await waitFor(() => js(() => window.fixtureClipboard.reads === 2), 'Ctrl+V must read clipboard')
+  await wait(150)
+  await key('Enter', 'Enter', 13)
+  await output('TIDE_KEY_PASTE')
+  await js(() => { delete navigator.clipboard; delete window.fixtureClipboard })
   const prompts = (await snapshot()).split('TIDE>').length
   await command('Start-Sleep -Seconds 20')
   await wait(500)
@@ -693,6 +752,11 @@ async function run() {
   await waitFor(async () => (await snapshot()).split('TIDE>').length > prompts, 'PowerShell did not return to the prompt after Ctrl+C')
   await command("Write-Output ('TIDECODE_' + 'INTERRUPTED')")
   await output('TIDECODE_INTERRUPTED')
+  if (clipboardOnly) {
+    assert.deepEqual(errors, [])
+    console.log('PASS: real xterm selection, Ctrl+C copy, right-click copy/paste, Ctrl+V and native PowerShell Ctrl+C interrupt.')
+    return
+  }
   await checkTerminalGutter('Chat')
 
   await command("Start-Sleep -Milliseconds 1000; Write-Output ('TIDE_HIDE_' + 'BACKGROUND')")
@@ -962,7 +1026,7 @@ async function run() {
 const watchdog = setTimeout(() => { console.error('The isolated Terminal smoke timed out.'); app.exit(1) }, 90_000)
 void run().then(() => {
   clearTimeout(watchdog)
-  if (!nativeProfileOnly && !nativeCmdOnly && !linkOnly) console.log(profileTerminals ? 'PASS: Profiled 1 and 5 live Windows shells, shown and hidden, with preserved background output.' :
+  if (!nativeProfileOnly && !nativeCmdOnly && !linkOnly && !clipboardOnly) console.log(profileTerminals ? 'PASS: Profiled 1 and 5 live Windows shells, shown and hidden, with preserved background output.' :
     'PASS: Independent Windows PTYs, compact V1 terminal tabs, launch/teardown, dark/light gutter and scrolling in Chat and Editor.')
   app.quit()
 }, error => { clearTimeout(watchdog); console.error(error); app.exit(1) })
