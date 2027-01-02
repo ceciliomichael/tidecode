@@ -3,7 +3,7 @@ import type { Stats } from 'node:fs'
 import { link, mkdir, open, rename, rmdir, unlink } from 'node:fs/promises'
 import path from 'node:path'
 import type { ProjectDocument } from '../../src/shared/projectWorkspace'
-import { decodeProjectText, hideActiveSaveStage, inspectProjectTarget, maxPreviewBytes, normalizeProjectLineEndings, parseProjectReference,
+import { decodeProjectText, hideActiveSaveStage, inspectProjectTarget, maxEditorPreviewBytes, maxPreviewBytes, normalizeProjectLineEndings, parseProjectReference,
   readProjectBytes, sameEntry, WorkspaceAccessError } from './projectFilesystem'
 
 const bom = Buffer.from([0xef, 0xbb, 0xbf])
@@ -53,9 +53,6 @@ async function verifyNoRecovery(root: string, parent: string[], name: string) {
     if (!missing(error)) throw error
   }
 }
-
-// Expanded limit is exclusive to explicitly requested read-only editor previews.
-const maxEditorPreviewBytes = 16 * 1024 * 1024
 
 export async function readProjectDocument(root: string, relative: unknown, editorPreview = false): Promise<ProjectDocument> {
   const parts = parseProjectReference(relative)

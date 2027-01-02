@@ -8,6 +8,8 @@ import { compareWorkspaceEntries as compareEntries, directoryPageSize as maxDire
 const cacheableDirectorySize = 8192
 const recentListings = new Map<string, { info: Stats; entries: WorkspaceEntry[]; expires: number }>()
 export const maxPreviewBytes = 2 * 1024 * 1024
+// Expanded limit is exclusive to explicitly requested read-only editor previews.
+export const maxEditorPreviewBytes = 16 * 1024 * 1024
 const activeSaveStages = new Set<string>()
 
 export function hideActiveSaveStage(stage: string) {

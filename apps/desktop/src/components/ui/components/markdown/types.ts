@@ -1,4 +1,4 @@
-import type { ReactNode } from "react";
+import type { ComponentType, ComponentPropsWithoutRef, ReactNode } from "react";
 import type { Components } from "react-markdown";
 import type { ElementProps } from "../../utilities/types";
 import type { TableProps } from "../table/Table";
@@ -19,6 +19,19 @@ export interface MarkdownTaskChange {
   line: number;
   checked: boolean;
 }
+/** A host resolves untrusted Markdown targets in the originating workspace.
+ * Raw paths are passed to these components, not assigned to DOM URLs. */
+export type MarkdownHostLinkProps = Omit<ComponentPropsWithoutRef<"a">, "download" | "target"> & {
+  attachment?: boolean;
+  filename?: string;
+};
+export type MarkdownHostImageProps = Pick<ComponentPropsWithoutRef<"img">, "src" | "alt" | "title" | "className"> & {
+  preview?: boolean;
+};
+export interface MarkdownHost {
+  Link: ComponentType<MarkdownHostLinkProps>;
+  Image: ComponentType<MarkdownHostImageProps>;
+}
 export interface MarkdownProps
   extends Omit<ElementProps<"div">, "children" | "content"> {
   content: string;
@@ -31,6 +44,7 @@ export interface MarkdownProps
   /** Set false for conversation headings without section-link buttons. */
   headingAnchors?: boolean;
   components?: Components;
+  host?: MarkdownHost;
   extensions?: Partial<Record<MarkdownExtension, boolean>>;
   codeOptions?: Omit<CodeBlockProps, "code" | "language" | "filename" | "ref">;
   /** Set false to omit the Source toggle from rendered diagrams. */

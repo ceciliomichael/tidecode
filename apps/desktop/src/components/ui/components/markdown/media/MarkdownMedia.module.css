@@ -43,6 +43,20 @@
   width: 100%;
   border-radius: var(--ss-control-radius);
 }
+.remoteMedia {
+  display: inline-flex;
+  align-items: flex-start;
+  flex-direction: column;
+  gap: 6px;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+.remoteMedia > button {
+  white-space: normal;
+  text-align: start;
+  height: auto;
+  min-height: var(--ss-control-height-sm, 24px);
+}
 .attachment {
   display: flex;
   align-items: center;

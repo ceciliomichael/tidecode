@@ -1,8 +1,8 @@
 const {wrap,addSection,updateSection,addPatch,updatePatch,pythonPatchCall}=require('./patch-fixtures.cjs')
-const { app, BrowserWindow, clipboard, dialog, ipcMain, shell, nativeImage } = require('electron')
+const { app, BrowserWindow, clipboard, dialog, ipcMain, shell, nativeImage, session } = require('electron')
 const assert = require('node:assert/strict')
 const { createHash } = require('node:crypto')
-const { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync } = require('node:fs')
+const { createReadStream, closeSync, existsSync, mkdirSync, mkdtempSync, openSync, readFileSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync, writeSync } = require('node:fs')
 const { tmpdir } = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
@@ -261,6 +261,30 @@ app.whenReady().then(async () => {
   let releaseTierStep
   const chatLinksSmoke=process.argv.includes('--chat-links-only')
   const externalChatLinks=[]
+  const nativeChatSaves=[], localChatLaunches=[], externalChatRequests=[]
+  const chatArtifact='build/app release 測試.apk'
+  const chatArtifactSize=82*1024*1024+137
+  let chatSaveDestination
+  const hashChatArtifact=async filename=>{
+    const digest=createHash('sha256')
+    for await(const chunk of createReadStream(filename))digest.update(chunk)
+    return digest.digest('hex')
+  }
+  const fileUri=filename=>pathToFileURL(filename).href
+  const absoluteMarkdownPath=filename=>filename.replaceAll('\\','/').split('/').map((part,i)=>i===0?part:encodeURIComponent(part)).join('/')
+  if(chatLinksSmoke){
+    for(const root of [alpha,beta])mkdirSync(path.join(root,'build'))
+    const fd=openSync(path.join(alpha,chatArtifact),'wx'), bytes=Buffer.alloc(1024*1024,0x6b)
+    try{for(let at=0;at<chatArtifactSize;at+=bytes.length){bytes.writeUInt32LE(at,0);let n=0,length=Math.min(bytes.length,chatArtifactSize-at);while(n<length)n+=writeSync(fd,bytes,n,length-n,at+n)}}finally{closeSync(fd)}
+    writeFileSync(path.join(beta,chatArtifact),'Beta artifact -- wrong project')
+    dialog.showSaveDialog=async(owner,options)=>{
+      assert.ok(owner instanceof BrowserWindow)
+      nativeChatSaves.push(options.defaultPath)
+      return chatSaveDestination?{canceled:false,filePath:chatSaveDestination}:{canceled:true}
+    }
+    shell.openPath=async filename=>{localChatLaunches.push(filename);return ''}
+    session.defaultSession.webRequest.onBeforeRequest({urls:['http://*/*','https://*/*']},(details,callback)=>{externalChatRequests.push(details.url);callback({cancel:true})})
+  }
   const externalAccessSmoke=process.argv.includes('--external-access-only')
   const workspaceMentionSmoke=process.argv.includes('--workspace-mentions-only')
   const mutationSmoke=workspaceMentionSmoke||externalAccessSmoke||serviceTierSmoke||chatLinksSmoke||contextRevertSmoke||process.argv.includes('--code-mutation-only')
@@ -447,7 +471,21 @@ app.whenReady().then(async () => {
             if(!outputs.length)events=call('return tools.read(path="src/main.ts")',0)
             else{assert.match(outputs.at(-1).output,/const answer = 42;/,'Resent model reads restored workspace bytes');events=reply('Read restored fixture complete.')}
           }
-          else if(chatLinksSmoke)events=reply('[Documentation](https://example.org/docs?q=one#start)\n\nhttp://example.org/plain\n\n[Email](mailto:test@example.org)\n\n[Blocked](file:///C:/Windows/)')
+          else if(chatLinksSmoke)events=reply([
+            '[Documentation](https://example.org/docs?q=one#start)',
+            'http://example.org/plain',
+            '[Email](mailto:test@example.org)',
+            '[Blocked](file:///C:/Windows/)',
+            '[Download artifact](build/app%20release%20%E6%B8%AC%E8%A9%A6.apk)',
+            '[Absolute artifact]('+absoluteMarkdownPath(path.join(alpha,chatArtifact))+')',
+            '[File URI artifact]('+fileUri(path.join(alpha,chatArtifact))+')',
+            '[Project source](src/main.ts)',
+            '[Absolute source]('+absoluteMarkdownPath(path.join(alpha,'src/main.ts'))+')',
+            '[File URI source]('+fileUri(path.join(alpha,'src/main.ts'))+')',
+            '[Missing artifact](build/missing.apk)',
+            '[Junction source](linked-folder/main.ts)',
+            '[Outside project]('+fileUri(path.join(beta,'src/main.ts'))+')',
+          ].join('\n\n'))
           else if(instructions?.startsWith('Main composer '))events=reply(instructions+' complete.')
           else if(!instructions)events=reply('Hello.')
           else if(outputs.length===0)events=call('return tools.list(path="src")',0)
@@ -1277,7 +1315,7 @@ app.whenReady().then(async () => {
     await wait(500)
     if(mutationSmoke){
       console.log('mutation fixture: select view');await selectView('Editor View','editor')
-      if(externalAccessSmoke){await click('Projects');await pick(beta);await until(hasExplorerText('src'),'Other registered project loaded')}
+      if(externalAccessSmoke||chatLinksSmoke){await click('Projects');await pick(beta);await until(hasExplorerText('src'),'Other registered project loaded')}
       await click('Projects');await pick(alpha)
       await until(hasExplorerText('src'),'Mutation project loaded')
       console.log('mutation fixture: connect');const connected=await js('(async()=>{const signed=await window.tidecodeAi.signIn();if(!signed.ok)return signed;return window.tidecodeAi.refreshModels()})()')
@@ -1519,19 +1557,79 @@ app.whenReady().then(async () => {
       }
       if(chatLinksSmoke){
         await send('Show links')
-        const linkSelector='[aria-label="Conversation"] [data-response-body] a'
+        const conversation='[aria-label="Conversation"]'
+        const linkSelector=conversation+' [data-response-body] a'
+        const fileSelector=conversation+' button[data-markdown-file]'
         const clickLink=label=>clickText(linkSelector,label)
-        await until("Array.from(document.querySelectorAll("+JSON.stringify(linkSelector)+")).some(el=>el.textContent==='Documentation')", 'Assistant Markdown link rendered')
+        const clickFile=label=>clickText(fileSelector,label)
+        const rendered=label=>"Array.from(document.querySelectorAll("+JSON.stringify(fileSelector)+")).some(el=>el.textContent.trim()==="+JSON.stringify(label)+" && el.getClientRects().length)"
+        const feedback=(label,value)=>"Array.from(document.querySelectorAll("+JSON.stringify(fileSelector)+")).some(el=>el.textContent.trim()==="+JSON.stringify(label)+" && el.parentElement.textContent.includes("+JSON.stringify(value)+"))"
+        await until(rendered('Download artifact'),'Assistant Markdown artifact rendered')
+        const initialWindowCount=BrowserWindow.getAllWindows().length
         const appUrl=win.webContents.getURL()
         assert.deepEqual(externalChatLinks, [], 'Links do not auto-launch')
         await clickLink('Documentation')
         assert.deepEqual(externalChatLinks, ['https://example.org/docs?q=one#start'])
         assert.equal(win.webContents.getURL(),appUrl,'Main window stays in TideCode')
+        // Relative and both local absolute forms use the owning project.
+        for(const [i,label] of ['Download artifact','Absolute artifact','File URI artifact'].entries()){
+          await until(rendered(label),label+' actionable')
+          chatSaveDestination=path.join(temp,'artifact-'+i+'.apk')
+          await clickFile(label)
+          await until(feedback(label,'Saved artifact-'+i+'.apk'),label+' saved',120)
+          assert.equal(path.basename(nativeChatSaves.at(-1)),path.basename(chatArtifact))
+          assert.equal(statSync(chatSaveDestination).size,chatArtifactSize)
+          assert.equal(await hashChatArtifact(chatSaveDestination),await hashChatArtifact(path.join(alpha,chatArtifact)),label+' exact bytes')
+        }
+        chatSaveDestination=undefined
+        await clickFile('Download artifact')
+        await until("Array.from(document.querySelectorAll("+JSON.stringify(fileSelector)+")).some(el=>el.textContent.trim()==='Download artifact'&&!el.disabled)",'Cancelled save finished')
+        assert.equal(nativeChatSaves.length,4)
+        for(const [label,reason] of [['Missing artifact','no longer available'],['Junction source','Links and special files']]){
+          await clickFile(label)
+          await until(feedback(label,reason),label+' blocked')
+        }
+        for(const label of ['Outside project','Blocked','Email']){
+          assert.ok(!await js("Array.from(document.querySelectorAll("+JSON.stringify(linkSelector+','+fileSelector)+")).some(el=>el.textContent.trim()==="+JSON.stringify(label)+")"),label+' never launches or saves')
+        }
+        assert.equal(nativeChatSaves.length,4,'Invalid source paths never open Save As')
+        assert.deepEqual(localChatLaunches,[])
+        assert.deepEqual(externalChatLinks,['https://example.org/docs?q=one#start'])
+        // Opening source uses the editor, not OS file execution. All three
+        // path forms should reach the same original Alpha document.
+        for(const label of ['Project source','Absolute source','File URI source']){
+          await clickFile(label)
+          await until(previewHas('42'),label+' opens owning project text editor').catch(async error=>{console.error('TEXT OPEN DEBUG',await js('document.body.innerText.slice(0,3000)'));throw error})
+        }
+        await switchProject('Alpha','Beta')
+        await until(hasExplorerText('src'),'Beta project selected')
+        await openProjectFile('main.ts')
+        await until(previewHas('73'),'Beta owns its own source')
+        await switchProject('Beta','Alpha')
+        // Restore the existing provider-backed history, rather than resend.
+        if(!await js(rendered('Download artifact'))){
+          await click('Chat history')
+          const titles=await historyTitles()
+          assert.equal(titles.length,1)
+          await clickText('[data-command-id^="thread-"] [data-command-label]',titles[0])
+        }
+        await until(rendered('Download artifact'),'Alpha historical link restored')
         await selectView('Chat View','chat')
+        await until(rendered('Download artifact'),'Chat View artifact restored')
         await until("Array.from(document.querySelectorAll("+JSON.stringify(linkSelector)+")).some(el=>el.textContent==='http://example.org/plain' && el.getClientRects().length)", 'Chat View URL rendered')
         await clickLink('http://example.org/plain')
         assert.deepEqual(externalChatLinks, ['https://example.org/docs?q=one#start','http://example.org/plain'])
-        // A new-window request must also be sent to the OS, not create an Electron window.
+        // Actual renderer reload of persisted conversation.
+        await win.webContents.reload()
+        await until(rendered('Download artifact'),'Persisted chat link restored after reload',150)
+        chatSaveDestination=path.join(temp,'reloaded.apk')
+        await clickFile('Download artifact')
+        await until(feedback('Download artifact','Saved reloaded.apk'),'Reloaded conversation saved owning Alpha bytes',120)
+        assert.equal(await hashChatArtifact(chatSaveDestination),await hashChatArtifact(path.join(alpha,chatArtifact)))
+        // Chat View text navigation transitions to Editor View.
+        await clickFile('Project source')
+        await until("Array.from(document.querySelectorAll('[data-workspace-editor] .monaco-editor .view-lines')).some(el=>el.textContent.includes('42'))",'Chat View opens text in editor surface',120)
+        assert.equal(readFileSync(path.join(beta,chatArtifact),'utf8'),'Beta artifact -- wrong project')
         await js("window.open('https://example.org/new-window','_blank')")
         await wait(150)
         assert.deepEqual(externalChatLinks, ['https://example.org/docs?q=one#start','http://example.org/plain','https://example.org/new-window'])
@@ -1540,9 +1638,11 @@ app.whenReady().then(async () => {
         await wait(150)
         assert.equal(externalChatLinks.length,3,'Non-web protocols never reach the OS opener')
         assert.equal(win.webContents.getURL(),appUrl)
-        assert.equal(BrowserWindow.getAllWindows().length,1)
+        assert.equal(BrowserWindow.getAllWindows().length,initialWindowCount)
+        assert.deepEqual(localChatLaunches,[],'Project links never execute a native file')
+        assert.deepEqual(externalChatRequests,[],'No browser network requests from Markdown')
         assert.deepEqual(errors,[])
-        console.log('PASS: Chat and Editor Markdown URLs use the OS browser; new-window requests and unsafe protocols cannot navigate Electron')
+        console.log('PASS Chat/Editor Markdown links: exact 82 MiB artifact saves, cancel, invalid scope, native text navigation, project switching, persisted history, external OS browser only')
         app.exit(0);return
       }
       if(contextRevertSmoke){

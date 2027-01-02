@@ -1,6 +1,6 @@
 const { app, BrowserWindow, dialog, shell } = require('electron')
 const assert = require('node:assert/strict')
-const { mkdirSync, mkdtempSync, writeFileSync, realpathSync, readFileSync } = require('node:fs')
+const { mkdirSync, mkdtempSync, writeFileSync, realpathSync, readFileSync, existsSync } = require('node:fs')
 const { tmpdir } = require('node:os')
 const path = require('node:path')
 const { pathToFileURL } = require('node:url')
@@ -15,6 +15,7 @@ const filler = Array.from({length: 60}, (_, i) => 'Paragraph of content ' + i).j
 writeFileSync(path.join(project, 'src/entry.md'), [
   '---\nname: Fixture\ndescription: Metadata should not become a heading.\ntags:\n  - preview\n---', '# Entry', '[Timeline](../index.md#chapter-two)', '[Jump](#local-section)',
   '[Open source](./file.ts)', '[External](https://example.org/path)',
+  '[Save archive](artifact.zip)',
   '[Blocked](../../outside.md)', '![Local image](pixel.png)',
   '![Remote fixture](https://example.invalid/image.png)', '<img id="unsafe-html">',
   '```ts\nconst sample = 42;\n```', '```diff\n- previous\n+ current\n```', '| A | B |\n|---|---|\n| one | two |',
@@ -24,6 +25,8 @@ writeFileSync(path.join(project, 'src/entry.md'), [
 ].join('\n\n'))
 writeFileSync(path.join(project, 'index.md'), '# Timeline\n\n' + filler + '\n\n## Chapter two\n\n[Back](src/entry.md#local-section)')
 writeFileSync(path.join(project, 'src/file.ts'), 'const marker = 42;')
+const archive = Buffer.from([0x50, 0x4b, 0x03, 0x04, 0x00, 0xff])
+writeFileSync(path.join(project, 'src/artifact.zip'), archive)
 writeFileSync(path.join(project, 'src/pixel.png'), Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRaoAAAAASUVORK5CYII=', 'base64'))
 const diagramZoomOnly = process.argv.includes('--diagram-zoom-only')
 if (diagramZoomOnly) {
@@ -38,17 +41,30 @@ if(imageRetention){
   writeFileSync(path.join(project,'src/entry.md'),'# Entry\n\n![First memory image](first.png)\n\n'+filler+'\n\n![Second memory image](second.png)')
 }
 dialog.showOpenDialog = async () => ({ canceled: false, filePaths: [project] })
+const savedArchive = path.join(temp, 'saved.zip')
+let cancelArchive = true
+dialog.showSaveDialog = async (_window, options) => {
+  assert.equal(path.basename(options.defaultPath), 'artifact.zip')
+  return cancelArchive ? { canceled: true } : { canceled: false, filePath: savedArchive }
+}
 const external = []
 shell.openExternal = async url => { external.push(url) }
 app.whenReady().then(async () => {
-  const created = new Promise(resolve => app.once('browser-window-created', (_, win) => {
-    win.hide()
-    const loaded = new Promise((ok, fail) => {
-      win.webContents.once('did-finish-load', ok)
-      win.webContents.once('did-fail-load', (_, code, desc) => fail(Error(code + ' ' + desc)))
-    })
-    resolve({win, loaded})
-  }))
+  const created = new Promise(resolve => {
+    const observe = (_, win) => {
+      win.hide()
+      win.webContents.once('did-finish-load', () => {
+        if (!win.webContents.getURL().includes('/dist/index.html')) return
+        app.removeListener('browser-window-created', observe)
+        resolve({win, loaded:Promise.resolve()})
+      })
+    }
+    app.on('browser-window-created', observe)
+  })
+  const attemptedRemote = []
+  require('electron').session.defaultSession.webRequest.onBeforeRequest({urls:['http://*/*','https://*/*']}, (details, respond) => {
+    attemptedRemote.push(details.url); respond({cancel:true})
+  })
   await import(pathToFileURL(path.join(__dirname, '../dist-electron/main.cjs')).href)
   const {win, loaded} = await created
   win.setSize(1280, 800); win.webContents.setBackgroundThrottling(false)
@@ -257,6 +273,13 @@ app.whenReady().then(async () => {
     assert.ok(!await js(`[...(${area}).querySelectorAll('a')].some(a => a.textContent==='Blocked')`))
     assert.equal(await js(`getComputedStyle((${area}).querySelector('a')).textDecorationLine`),'none')
     assert.deepEqual(external, [], 'No auto-launch of external URLs')
+    assert.deepEqual(attemptedRemote, [], 'Workspace preview does not load remote content')
+    await click(link, 'Save archive')
+    assert.equal(existsSync(savedArchive), false, 'Cancelled native export leaves no destination')
+    cancelArchive = false
+    await click(link, 'Save archive')
+    await until(`(${area})?.innerText.includes('Saved saved.zip')`, 'Native export feedback')
+    assert.deepEqual(readFileSync(savedArchive), archive, 'Workspace Markdown link exports exact bytes')
     await click(link, 'External')
     assert.deepEqual(external, ['https://example.org/path'])
     await click(link, 'Jump')

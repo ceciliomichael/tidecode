@@ -1,12 +1,14 @@
 "use client";
 import "../../../utilities/focusModality";
-import { useState } from "react";
+import { useState, type ReactNode } from "react";
 import { Dialog } from "../../dialog/Dialog";
 import { Card } from "../../card/Card";
+import { Button } from "../../button/Button";
 import { Tooltip } from "../../tooltip/Tooltip";
 import { cx } from "../../../utilities/classes";
 import type { ElementProps } from "../../../utilities/types";
-import { safeMarkdownUrl } from "../parser/security";
+import { remoteMarkdownMediaUrl, safeMarkdownUrl } from "../parser/security";
+import type { MarkdownHostImageProps } from "../types";
 import s from "./MarkdownMedia.module.css";
 
 export interface MarkdownImageProps extends ElementProps<"img"> {
@@ -67,7 +69,7 @@ export function ImagePreview({
         open={open}
         onOpenChange={setOpen}
       >
-        {open && <MarkdownImage src={url} alt={alt} />}
+        {open && <MarkdownImage {...imageProps} src={url} alt={alt} />}
       </Dialog>
     </div>
   );
@@ -124,16 +126,65 @@ export function MarkdownAudio({
     <span>Audio unavailable</span>
   );
 }
+
+type RemoteMediaKind = "image" | "audio" | "video";
+interface RemoteMediaProps {
+  src?: string;
+  kind: RemoteMediaKind;
+  label?: string;
+  preview?: boolean;
+  className?: string;
+  title?: string;
+  openOriginal?: ReactNode;
+}
+/** An untrusted URL is not loaded simply because an assistant printed it.
+ * The visible hostname identifies the requested origin before user consent.
+ * No poster or secondary resource is loaded as a consequence of this action. */
+export function RemoteMarkdownMedia({ src, ...props }: RemoteMediaProps) {
+  const url = remoteMarkdownMediaUrl(src);
+  if (!url) return <span title="Unsupported media URL">{props.label || props.kind} (media unavailable)</span>;
+  return <RemoteMedia key={url + ":" + props.kind} url={url} {...props} />;
+}
+function RemoteMedia({ url, kind, label, preview, className, title, openOriginal }: Omit<RemoteMediaProps, "src"> & { url: string }) {
+  const [phase, setPhase] = useState<"idle" | "loaded" | "error">("idle");
+  const host = new URL(url).host;
+  const contentLabel = label || (kind === "image" ? "Image" : kind === "audio" ? "Audio" : "Video");
+  const onError = () => setPhase("error");
+  const externalProps = { crossOrigin: "anonymous" as const, onError };
+  return <span className={cx(s.remoteMedia, className)} title={title}>
+    {phase === "loaded" ? (
+      kind === "image" ? (
+        <MarkdownImage src={url} alt={contentLabel} preview={preview} loading="eager" referrerPolicy="no-referrer" {...externalProps} />
+      ) : kind === "audio" ? (
+        <MarkdownAudio src={url} aria-label={contentLabel} {...externalProps} />
+      ) : (
+        <MarkdownVideo src={url} aria-label={contentLabel} {...externalProps} />
+      )
+    ) : <>
+      <span>{contentLabel}{phase === "error" ? " (could not load media)" : ""}</span>
+      <Button variant="outline" size="sm" onClick={() => setPhase("loaded")}>
+        {phase === "error" ? "Retry" : `Load ${kind}`} from {host}
+      </Button>
+      {openOriginal}
+    </>}
+  </span>;
+}
+export function RemoteMarkdownImage({ alt, src, preview, className, title, openOriginal }: MarkdownHostImageProps & { openOriginal?: ReactNode }) {
+  return <RemoteMarkdownMedia src={src} kind="image" label={alt} preview={preview} title={title} className={className} openOriginal={openOriginal} />;
+}
 export interface FileAttachmentProps
   extends Omit<ElementProps<"div">, "title"> {
   href: string;
   filename: string;
   description?: string;
+  /** Host-supplied safe save control replaces the generic browser link. */
+  action?: ReactNode;
 }
 export function FileAttachment({
   href,
   filename,
   description,
+  action,
   className,
   ...props
 }: FileAttachmentProps) {
@@ -156,7 +207,7 @@ export function FileAttachment({
         <strong>{filename}</strong>
         {description && <small>{description}</small>}
       </span>
-      {url && (
+      {action !== undefined ? action : url && (
         <Tooltip content="Download file" className={s.downloadWrap}>
           <a
             className={s.download}
@@ -186,21 +237,25 @@ export interface LinkPreviewProps extends Omit<ElementProps<"div">, "title"> {
   title: string;
   description?: string;
   image?: string;
+  link?: ReactNode;
+  thumbnail?: ReactNode;
 }
 export function LinkPreview({
   href,
   title,
   description,
   image,
+  link,
+  thumbnail,
   className,
   ...props
 }: LinkPreviewProps) {
   const url = safeMarkdownUrl(href);
   return (
     <Card {...props} className={cx(s.attachment, className)}>
-      {image && <MarkdownImage src={image} alt="" />}
+      {thumbnail !== undefined ? thumbnail : image && <MarkdownImage src={image} alt="" />}
       <div className={s.fileText}>
-        {url ? (
+        {link !== undefined ? link : url ? (
           <a className={s.action} href={url}>
             {title}
           </a>
@@ -209,6 +264,7 @@ export function LinkPreview({
         )}
         {description && <small>{description}</small>}
         {url && <small>{url}</small>}
+        {link !== undefined && (description || thumbnail) && <small>Preview supplied by the message</small>}
       </div>
     </Card>
   );

@@ -224,3 +224,27 @@
 .scrollArea[data-long-history="true"][data-chat-following="false"] {
   overflow-anchor: auto;
 }
+.fragmentNotice {
+  position: absolute;
+  inset-block-end: 8px;
+  inset-inline: 12px;
+  margin-inline: auto;
+  width: fit-content;
+  max-width: calc(100% - 24px);
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  color: var(--ss-text);
+  background: var(--ss-panel);
+  border: 1px solid var(--ss-line);
+  border-radius: 6px;
+  padding: 6px 10px;
+  z-index: 2;
+}
+.fragmentNotice button {
+  font: inherit;
+  background: none;
+  border: 0;
+  color: var(--ss-accent);
+  cursor: pointer;
+}

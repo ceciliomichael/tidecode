@@ -383,6 +383,9 @@ export function Diagram({
       </div>
       {sourceView && <DiagramSource source={sourceText} />}
       {(result.model || !sourceView) && viewer()}
+      {/* Invalid syntax must remain inspectable and copyable even when the
+          normal chat/workspace diagram Source toggle is intentionally hidden. */}
+      {!result.model && !sourceView && source && !showSource && <DiagramSource source={source} />}
       {inTab && tabHost.target && createPortal(expandedViewer(), tabHost.target)}
       <Dialog
         title={expandedEntry?.title ?? effectiveTitle}

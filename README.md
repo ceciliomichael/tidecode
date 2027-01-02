@@ -43,6 +43,7 @@ Both views support light and dark themes. Screenshots show the actual Windows ap
 - Start a conversation without opening a folder, or keep project conversations organized around your workspace.
 - Explore a codebase, search files, create and edit code, and execute commands through the AI's tools.
 - Attach images and files, mention project paths, queue follow-up messages and steer ongoing work.
+- Open source files from assistant replies and save generated project artifacts, including APKs, archives and PDFs, with the native Save As dialog.
 - Continue long sessions with live context estimates and automatic context compaction.
 - Revisit or branch conversations, review file changes, and revert supported edits when needed.
 

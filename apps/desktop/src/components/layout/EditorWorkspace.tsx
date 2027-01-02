@@ -43,6 +43,7 @@ import { ProjectGitReader } from '../source-control/projectGitReader'
 import { SourceControlPanel, type HistoryDiffLabel, type SourceControlViewState } from '../source-control/SourceControlPanel'
 import { GitFileDiff } from '../source-control/GitFileDiff'
 import { ChatDiffTab, SnapshotChatDiffTab, ChatDiffTabHost, ChatFolderRevealHost } from '../chat/ChatDiffTab'
+import { ChatMarkdownOpenHost } from '../chat/ChatMarkdownHost'
 import { ChatWorkspacePanel, type ChatWorkspaceTool } from './ChatWorkspacePanels'
 import type { PreviewFileDiff } from '../chat/FileDiffPreview'
 import { ChatDiffSnapshot } from '../chat/chatDiffSnapshot'
@@ -826,11 +827,37 @@ export function EditorWorkspace({
   })
   function openMarkdownPath(path: string, anchor?: string) {
     selectFile(path)
-    if (sourcePreviewType(path) === 'markdown' && openProjectId) {
+    const type = sourcePreviewType(path)
+    if (type && openProjectId) {
       previews.show(path)
-      if (anchor) setAnchors(previous => { const key = previewKey(openProjectId, 'markdown', path); return { ...previous, [key]: { anchor, request: (previous[key]?.request ?? 0) + 1 } } })
+      if (type === 'markdown' && anchor !== undefined) setAnchors(previous => { const key = previewKey(openProjectId, 'markdown', path); return { ...previous, [key]: { anchor, request: (previous[key]?.request ?? 0) + 1 } } })
     }
   }
+  const [pendingMarkdownFile, setPendingMarkdownFile] = useState<{ projectId: string; path: string; anchor?: string }>()
+  const currentMarkdownProject = useRef(project?.id)
+  currentMarkdownProject.current = project?.id
+  const openChatMarkdownFile = useCallback((projectId: string, path: string, anchor?: string) => {
+    // Guard both stale callbacks after an asynchronous inspection and a
+    // changed active workspace. Never redirect an old link to another root.
+    if (currentMarkdownProject.current !== projectId) return false
+    setPendingMarkdownFile({ projectId, path, anchor })
+    if (!enabled) onSelectChatTool('file')
+    setMaximizedFor(undefined)
+    return true
+  }, [enabled, onSelectChatTool])
+  useLayoutEffect(() => {
+    if (!pendingMarkdownFile) return
+    if (pendingMarkdownFile.projectId !== currentMarkdownProject.current) {
+      setPendingMarkdownFile(undefined)
+      return
+    }
+    if (openProjectId !== pendingMarkdownFile.projectId || !fileSurfaceVisible) return
+    setPendingMarkdownFile(undefined)
+    openMarkdownPath(pendingMarkdownFile.path, pendingMarkdownFile.anchor)
+    // The request object snapshots the click; the project/file surface gates
+    // applying it until the chat-view side panel has mounted.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [pendingMarkdownFile, openProjectId, fileSurfaceVisible])
 
   const knownSourceLanguage = active && resolveCodeLanguage(undefined, active) !== 'text'
   const statusFile = !isRaster && !previews.active && !activeDiagram && !activeDiffTab && !maximized &&
@@ -1242,7 +1269,9 @@ export function EditorWorkspace({
         {enabled && renderHeader(editorActions)}
         <DiagramTabHost.Provider value={enabled ? diagramHost : null}>
           <ChatDiffTabHost.Provider value={openChatDiff}>
-            <ChatFolderRevealHost.Provider value={enabled || chatSideOpen ? revealApprovalFolder : null}>{children}</ChatFolderRevealHost.Provider>
+            <ChatFolderRevealHost.Provider value={enabled || chatSideOpen ? revealApprovalFolder : null}>
+              <ChatMarkdownOpenHost.Provider value={openChatMarkdownFile}>{children}</ChatMarkdownOpenHost.Provider>
+            </ChatFolderRevealHost.Provider>
           </ChatDiffTabHost.Provider>
         </DiagramTabHost.Provider>
       </section>

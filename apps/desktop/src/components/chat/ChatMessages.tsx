@@ -14,6 +14,9 @@ import type { ComposerDraft } from '../../shared/composerMentions'
 import type { ApprovalMode } from '../../shared/ai'
 import { ChatUserMessage } from './ChatUserMessage'
 import { finalAssistantText } from '../../shared/reasoningTimeline'
+import { ChatMarkdownProvider } from './ChatMarkdownHost'
+import { jumpToMarkdownFragment } from '../../shared/markdownFragment'
+import type { WorkspaceProject } from '../../shared/projectWorkspace'
 import compactMarkdown from '../../shared/CompactMarkdown.module.css'
 import styles from './ChatMessages.module.css'
 
@@ -104,6 +107,7 @@ interface ChatMessagesProps {
   tabId?: string
   threadId?: string
   projectId?: string
+  project?: WorkspaceProject
   onEditMessage?: (message: ChatMessage) => void
   onRevertMessage?: (message: ChatMessage) => void
   actionsBusy?: boolean
@@ -189,7 +193,7 @@ function MockAssistant({ message, demo, compact, lastInTurn }: {
 // App-authored provider prefix shown in the conversation. These bubbles
 // are rendered separately from real messages and have no edit/revert/actions.
 export function ChatMessages({ ref, messages, showDiscovery, showFailedCalls, loading, emptyStateFolderName, onDecision, onRealDecision, composerMenuOpen = false, scrollState, approvalState,
-  visible = true, compact = false, tabId, threadId, projectId, onEditMessage, onRevertMessage, editingTurnId, revertPreview, editComposer, onBranchMessage, actionsBusy }: ChatMessagesProps) {
+  visible = true, compact = false, tabId, threadId, projectId, project, onEditMessage, onRevertMessage, editingTurnId, revertPreview, editComposer, onBranchMessage, actionsBusy }: ChatMessagesProps) {
   const approvalDock = useRef<ChatApprovalHandle>(null)
   const collapseOnScroll = useCallback(() => approvalDock.current?.collapse(), [])
   const streaming = messages.some(message => message.live?.status === 'running' || (message.demo && mockRunEndAt(message.demo) > Date.now()))
@@ -247,25 +251,19 @@ export function ChatMessages({ ref, messages, showDiscovery, showFailedCalls, lo
   ]:[]
 
 
-  function navigateFragment(event: MouseEvent<HTMLElement>) {
-    if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return
+  const [fragmentNotice, setFragmentNotice] = useState('')
+  async function navigateFragment(event: MouseEvent<HTMLElement>) {
+    if (event.defaultPrevented || (event.button !== 0 && event.button !== 1)) return
     if (!(event.target instanceof Element)) return
     const link = event.target.closest<HTMLAnchorElement>('a[href^="#"]')
     if (!link) return
-    const fragment = link.getAttribute('href')?.slice(1)
-    if (!fragment) return
-
     const area = event.currentTarget
-    const target = document.getElementById(fragment)
-    if (!target || !area.contains(target)) return
-
     event.preventDefault()
-    if (!target.hasAttribute('tabindex') && target.tabIndex < 0) {
-      target.tabIndex = -1
-    }
-    target.focus({ preventScroll: true })
-    const offset = target.getBoundingClientRect().top - area.getBoundingClientRect().top
-    area.scrollTop += offset - 16
+    event.stopPropagation()
+    pauseFollow()
+    const fragment = link.getAttribute('href')?.slice(1) ?? ''
+    setFragmentNotice('')
+    if (!await jumpToMarkdownFragment(area, fragment, { origin: link })) setFragmentNotice('Section not found in this message.')
   }
 
   const userTurns = new Map(messages.flatMap(message => message.role === 'user' && message.turnId ? [[message.turnId, message] as const] : []))
@@ -284,7 +282,8 @@ export function ChatMessages({ ref, messages, showDiscovery, showFailedCalls, lo
   const branchMessage = useCallback(async (turnId: string) => { await rowActions.current.onBranchMessage?.(turnId) }, [])
   return (
     <div className={styles.viewport} data-ss-scrollbar-host="" data-chat-tab-content={tabId} data-revert-preview={revertPreview || undefined}>
-    <section ref={scrollArea} className={styles.scrollArea} data-workspace-edge-fade data-chat-following={following} data-long-history={longHistory || undefined} aria-label={visible ? "Conversation" : undefined} onClick={navigateFragment}>
+    <section ref={scrollArea} className={styles.scrollArea} data-workspace-edge-fade data-chat-following={following} data-long-history={longHistory || undefined} aria-label={visible ? "Conversation" : undefined} onClick={event => void navigateFragment(event)} onAuxClick={event => void navigateFragment(event)}>
+      <ChatMarkdownProvider project={project?.id === projectId ? project : undefined} active={visible}>
       {loading ? <div aria-busy="true" /> : messages.length === 0 ? (
         <div className={styles.empty} data-empty-thread>
           <span className={styles.wordmark} role="img" aria-label="TideCode"
@@ -313,7 +312,9 @@ export function ChatMessages({ ref, messages, showDiscovery, showFailedCalls, lo
           })}
         </div>
       )}
+      </ChatMarkdownProvider>
     </section>
+    {fragmentNotice && <div className={styles.fragmentNotice} role="status"><span>{fragmentNotice}</span><button type="button" onClick={() => setFragmentNotice('')}>Dismiss</button></div>}
     {proposal&&realReview?.live ? <ChatApprovalDock ref={approvalDock} key={proposal.id} changes={realReviewFiles}
       real composerMenuOpen={composerMenuOpen} presentation={approvalState?.presentation} initialOpen={!wasVisible.current}
       onDecision={decision=>onRealDecision?.(realReview.live!.id,proposal.id,decision)} /> :

@@ -5,7 +5,7 @@ import { markdownMetadataRows, splitMarkdownDocument } from '../../shared/markdo
 import { DiagramGallery } from '../ui/components/diagram/DiagramGallery'
 import { LazyMarkdown as Markdown } from '../../shared/LazyMarkdown'
 import { MarkdownHeading, MarkdownLink } from '../ui/components/markdown/typography/MarkdownTypography'
-import { slug } from '../ui/components/markdown/parser/headings'
+import { jumpToMarkdownFragment } from '../../shared/markdownFragment'
 import { createMarkdownImageBudget, WorkspaceMarkdownImage, type MarkdownImageBudget } from './WorkspaceMarkdownImage'
 import { Table } from '../ui/components/table/Table'
 import compactMarkdown from '../../shared/CompactMarkdown.module.css'
@@ -59,17 +59,6 @@ const previewComponents: Components = {
   h6: ({ node, ...props }) => <MarkdownHeading {...props} level={6} anchor={false} />,
 }
 
-function findFragment(area: HTMLElement, prefix: string, fragment: string): HTMLElement | undefined {
-  const targets = Array.from(area.querySelectorAll<HTMLElement>('[id]'))
-  // SSUI namespaces both headings and GFM footnotes per instance. Search
-  // within this preview, never a different mounted tab with identical headings.
-  const names = [fragment, `${prefix}-h-${fragment}`, `${prefix}-h-${slug(fragment)}`]
-  for (const name of names) {
-    const target = targets.find(element => element.id === name)
-    if (target) return target
-  }
-}
-
 export function WorkspaceFilePreview({ text, projectId, source, active = true, scrollState, anchor, anchorRequest,
   onOpenPath, onCacheBytes }: WorkspaceFilePreviewProps) {
   const preview = useRef<HTMLElement>(null)
@@ -80,20 +69,15 @@ export function WorkspaceFilePreview({ text, projectId, source, active = true, s
   cacheReporter.current = onCacheBytes
   const [budget] = useState(() => createMarkdownImageBudget(bytes => cacheReporter.current?.(bytes)))
   const [notice, setNotice] = useState('')
+  const activeRef = useRef(active)
+  activeRef.current = active
   const document = useMemo(() => splitMarkdownDocument(text), [text])
   const metadata = useMemo(() => document.metadata === undefined ? [] : markdownMetadataRows(document.metadata), [document.metadata])
 
-  function jump(fragment: string, focus = true) {
+  async function jump(fragment: string, focus = true, origin?: HTMLElement) {
     const area = preview.current
     if (!area) return false
-    if (!fragment) { area.scrollTop = 0; saved.top = 0; return true }
-    const target = findFragment(area, prefix, fragment)
-    if (!target) return false
-    area.scrollTop += target.getBoundingClientRect().top - area.getBoundingClientRect().top - 16
-    if (focus) {
-      if (!target.hasAttribute('tabindex') && target.tabIndex < 0) target.tabIndex = -1
-      target.focus({ preventScroll: true })
-    }
+    if (!await jumpToMarkdownFragment(area, fragment, { focus, origin, decoded: true })) return false
     saved.top = area.scrollTop
     return true
   }
@@ -110,11 +94,28 @@ export function WorkspaceFilePreview({ text, projectId, source, active = true, s
     if (saved.appliedAnchor === anchor && saved.appliedAnchorRequest === anchorRequest) return
     // The heading might not exist until the guarded source read returns. Try
     // again on text changes, rather than marking unsuccessful navigation done.
-    if (jump(anchor)) {
-      saved.appliedAnchor = anchor
-      saved.appliedAnchorRequest = anchorRequest
-      setNotice('')
-    } else if (text) setNotice('Section not found in this document.')
+    let cancelled = false
+    let observer: MutationObserver | undefined
+    const apply = async () => {
+      if (cancelled) return
+      const found = await jump(anchor)
+      if (cancelled) return
+      if (found) {
+        saved.appliedAnchor = anchor
+        saved.appliedAnchorRequest = anchorRequest
+        setNotice('')
+      } else if (text) setNotice('Section not found in this document.')
+    }
+    const area = preview.current
+    if (area && !area.querySelector('[data-markdown-root]')) {
+      observer = new MutationObserver(() => {
+        if (!area.querySelector('[data-markdown-root]')) return
+        observer?.disconnect()
+        void apply()
+      })
+      observer.observe(area, { childList: true, subtree: true })
+    } else void apply()
+    return () => { cancelled = true; observer?.disconnect() }
   // jump only reads the current preview and its supplied scroll state.
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, anchor, anchorRequest, text, saved])
@@ -131,9 +132,21 @@ export function WorkspaceFilePreview({ text, projectId, source, active = true, s
     if (!target) return
     setNotice('')
     if (target.kind === 'anchor') {
-      if (!jump(target.anchor)) setNotice('Section not found in this document.')
+      if (!await jump(target.anchor, true, target.anchor ? link : undefined)) setNotice('Section not found in this document.')
     } else if (target.kind === 'file') {
-      onOpenPath(target.relative, target.anchor)
+      try {
+        const bridge = window.tidecodeProjects
+        if (!bridge) { setNotice('Project file access is unavailable.'); return }
+        const info = await bridge.inspectMarkdownFile(projectId, target.relative)
+        if (!activeRef.current) return
+        if (!info.ok) { setNotice(info.message); return }
+        if (info.value.kind !== 'artifact') onOpenPath(target.relative, target.anchor)
+        else {
+          const result = await bridge.saveProjectFile(projectId, target.relative)
+          if (!result.ok) setNotice(result.message)
+          else if (!result.value.canceled) setNotice('Saved ' + result.value.filename)
+        }
+      } catch { setNotice('Unable to open or save this project file.') }
     } else {
       try {
         const result = await window.tidecodeProjects?.openMarkdownWebLink?.(projectId, target.url)

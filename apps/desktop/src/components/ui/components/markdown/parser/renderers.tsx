@@ -9,8 +9,8 @@ import {
 } from "react";
 import type { Components } from "react-markdown";
 import type { Element, ElementContent } from "hast";
-import type { MarkdownProps, MarkdownHeading } from "../types";
-import { allowedValue } from "./security";
+import type { MarkdownProps, MarkdownHeading, MarkdownHostLinkProps, MarkdownHostImageProps } from "../types";
+import { allowedValue, remoteMarkdownMediaUrl } from "./security";
 import {
   MarkdownHeading as Heading,
   MarkdownParagraph,
@@ -43,12 +43,10 @@ import {
 } from "../callouts/MarkdownCallout";
 import { CodeBlock } from "../code/CodeBlock";
 import {
-  MarkdownImage,
-  ImagePreview,
   Figure,
   FigureCaption,
-  MarkdownVideo,
-  MarkdownAudio,
+  RemoteMarkdownImage,
+  RemoteMarkdownMedia,
   FileAttachment,
   LinkPreview,
 } from "../media/MarkdownMedia";
@@ -87,8 +85,24 @@ type RenderOptions = Pick<
   | "extensions"
   | "preserveWhitespace"
   | "headingAnchors"
+  | "host"
 >;
 export const MarkdownRenderContext = createContext<RenderOptions>({});
+function HostLink({ attachment, filename, href, children, ...props }: MarkdownHostLinkProps) {
+  const { host } = useContext(MarkdownRenderContext);
+  if (host) return <host.Link {...props} attachment={attachment} filename={filename} href={href}>{children}</host.Link>;
+  // Without a host, never navigate the renderer to unresolved paths. An
+  // attachment label alone cannot prove there is a downloadable local file.
+  const url = remoteMarkdownMediaUrl(href);
+  return url || href?.startsWith("#") ? (
+    <MarkdownLink {...props} href={url ?? href}>{children}</MarkdownLink>
+  ) : <span title="Link unavailable">{children}</span>;
+}
+function HostImage(props: MarkdownHostImageProps) {
+  const { host } = useContext(MarkdownRenderContext);
+  if (host) return <host.Image {...props} />;
+  return <RemoteMarkdownImage {...props} openOriginal={<HostLink href={props.src}>Open original</HostLink>} />;
+}
 function flow(children: ReactNode) {
   return <div className={layout.flow}>{children}</div>;
 }
@@ -258,6 +272,13 @@ function directiveChildren(children: ReactNode, names: string[]) {
     ),
   );
 }
+function completeDirectiveGroup(children: ReactNode, names: string[]) {
+  const items = directiveChildren(children, names);
+  // Remark inserts whitespace-only text nodes around blocks. Non-whitespace
+  // text or unrelated elements must not disappear behind an interactive shell.
+  const meaningful = Children.toArray(children).filter(child => typeof child !== "string" || child.trim());
+  return items.length && items.length === meaningful.length ? items : null;
+}
 function childLabel(child: Child, fallback: string) {
   return (
     field(child.props.node, "label") ||
@@ -311,18 +332,21 @@ function renderDirective(
           {children}
         </MarkdownInline>
       );
-    case "tabs":
+    case "tabs": {
+      const tabs = completeDirectiveGroup(children, ["tab"]);
+      if (!tabs) return flow(<>{label && <strong>{label}</strong>}{children}</>);
       return (
         <MarkdownTabs
           label={label || "Tabbed content"}
           variant={allowedValue(attr("variant"), tabVariants, "line")}
-          items={directiveChildren(children, ["tab"]).map((child, i) => ({
+          items={tabs.map((child, i) => ({
             value: String(i),
             label: childLabel(child, "Tab " + (i + 1)),
             content: flow(child.props.children),
           }))}
         />
       );
+    }
     case "details":
       return (
         <MarkdownDetails
@@ -332,22 +356,27 @@ function renderDirective(
           {flow(children)}
         </MarkdownDetails>
       );
-    case "accordion":
+    case "accordion": {
+      const items = completeDirectiveGroup(children, ["section"]);
+      if (!items) return flow(<>{label && <strong>{label}</strong>}{children}</>);
       return (
         <MarkdownAccordion
-          items={directiveChildren(children, ["section"]).map((child, i) => ({
+          items={items.map((child, i) => ({
             id: String(i),
             title: childLabel(child, "Section " + (i + 1)),
             content: flow(child.props.children),
           }))}
         />
       );
+    }
     case "steps":
     case "timeline": {
       const Tag = kind === "steps" ? MarkdownSteps : Timeline;
+      const items = completeDirectiveGroup(children, ["step", "event"]);
+      if (!items) return flow(<>{label && <strong>{label}</strong>}{children}</>);
       return (
         <Tag
-          items={directiveChildren(children, ["step", "event"]).map(
+          items={items.map(
             (child, i) => ({
               title: childLabel(child, "Step " + (i + 1)),
               date: field(child.props.node, "date") || undefined,
@@ -382,37 +411,37 @@ function renderDirective(
         </Figure>
       );
     case "image":
-      return <ImagePreview src={attr("src")} alt={attr("alt") || label} />;
+      return <HostImage src={attr("src")} alt={attr("alt") || label} preview />;
     case "video":
-      return (
-        <MarkdownVideo
-          src={attr("src")}
-          poster={attr("poster")}
-          aria-label={label || "Video"}
-        />
-      );
-    case "audio":
-      return <MarkdownAudio src={attr("src")} aria-label={label || "Audio"} />;
+    case "audio": {
+      const src = attr("src");
+      // Only opt-in HTTP(S) playback is allowed here. Local media uses the
+      // host's native save mechanism instead of arbitrary renderer file URLs.
+      if (remoteMarkdownMediaUrl(src)) return <RemoteMarkdownMedia src={src} kind={kind} label={label} openOriginal={<HostLink href={src}>Open original</HostLink>} />;
+      return <HostLink href={src} attachment>{label || `Save ${kind}`}</HostLink>;
+    }
     case "attachment":
       return inline ? (
-        <MarkdownLink href={attr("href")} download>
+        <HostLink href={attr("href")} attachment filename={attr("filename") || undefined}>
           {label || attr("filename")}
-        </MarkdownLink>
+        </HostLink>
       ) : (
         <FileAttachment
           href={attr("href")}
           filename={attr("filename") || label || "Attachment"}
           description={attr("description")}
+          action={<HostLink href={attr("href")} attachment filename={attr("filename") || undefined}>{remoteMarkdownMediaUrl(attr("href")) ? "Open link" : "Save file"}</HostLink>}
         />
       );
     case "link-preview":
       return inline ? (
-        <MarkdownLink href={attr("href")}>{label}</MarkdownLink>
+        <HostLink href={attr("href")}>{label}</HostLink>
       ) : (
         <LinkPreview
           href={attr("href")}
           title={label || attr("title") || "Link"}
-          image={attr("src") || undefined}
+          link={<HostLink href={attr("href")}>{label || attr("title") || "Link"}</HostLink>}
+          thumbnail={attr("src") ? <HostImage src={attr("src")} alt="Link image" /> : null}
           description={attr("description")}
         />
       );
@@ -423,11 +452,7 @@ function renderDirective(
           ? options.previews[name]
           : undefined;
       if (registered === undefined)
-        return (
-          <MarkdownCallout type="note" title="Preview unavailable">
-            {children}
-          </MarkdownCallout>
-        );
+        return flow(<>{label && <strong>{label}</strong>}{children}</>);
       const code = findTag(node, "code");
       return (
         <ComponentPreview
@@ -439,14 +464,15 @@ function renderDirective(
     case "api":
     case "properties": {
       const Tag = kind === "api" ? APIReference : PropertyTable;
-      const properties = directiveChildren(children, ["property"]).map(
+      const items = completeDirectiveGroup(children, ["property"]);
+      if (!items) return flow(<>{label && <strong>{label}</strong>}{children}</>);
+      const properties = items.map(
         (child) => ({
           name: childLabel(child, ""),
           type: field(child.props.node, "type") || "unknown",
           defaultValue: field(child.props.node, "default") || undefined,
           required: field(child.props.node, "required") === "true",
-          description:
-            field(child.props.node, "description") || child.props.children,
+          description: <>{field(child.props.node, "description")}{child.props.children}</>,
         }),
       );
       return properties.length ? (
@@ -497,6 +523,12 @@ function renderDirective(
           {flow(children)}
         </MarkdownCallout>
       );
+    case "tab":
+    case "section":
+    case "step":
+    case "event":
+    case "property":
+      return flow(<>{label && <strong>{label}</strong>}{attr("date") && <small>{attr("date")}</small>}{attr("type") && <small>{attr("type")}</small>}{attr("description") && <span>{attr("description")}</span>}{children}</>);
     default:
       return inline ? <span>{children}</span> : <div>{children}</div>;
   }
@@ -515,9 +547,9 @@ export const markdownRenderers: Components = {
   h5: function H5({ node, ...props }) { return <Heading {...props} level={5} anchor={useContext(MarkdownRenderContext).headingAnchors !== false} />; },
   h6: function H6({ node, ...props }) { return <Heading {...props} level={6} anchor={useContext(MarkdownRenderContext).headingAnchors !== false} />; },
   p: ({ node, ...props }) => <MarkdownParagraph {...props} />,
-  a: ({ node, ...props }) => <MarkdownLink {...props} />,
+  a: ({ node, ...props }) => <HostLink {...props} />,
   hr: () => <MarkdownRule />,
-  img: ({ node, ...props }) => <MarkdownImage {...props} />,
+  img: ({ node, ...props }) => <HostImage {...props} />,
   pre: function Fence({ node, children }) {
     return renderFence(node, children, useContext(MarkdownRenderContext));
   },

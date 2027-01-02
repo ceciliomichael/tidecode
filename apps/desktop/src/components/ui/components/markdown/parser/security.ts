@@ -29,3 +29,14 @@ export function allowedValue<T extends string>(
 ): T {
   return allowed.includes(value as T) ? (value as T) : fallback;
 }
+
+/** Remote media is a deliberate, credential-free HTTP(S) request. Never
+ * hand arbitrary or credential-bearing schemes to a media element. */
+export function remoteMarkdownMediaUrl(value: string | undefined): string | undefined {
+  if (!value || value.length > 4096 || !/^https?:\/\//i.test(value) || /[\u0000-\u0020\u007f\\]/.test(value)) return undefined;
+  try {
+    const url = new URL(value);
+    if (!url.hostname || url.username || url.password || !["http:", "https:"].includes(url.protocol)) return undefined;
+    return url.href;
+  } catch { return undefined; }
+}

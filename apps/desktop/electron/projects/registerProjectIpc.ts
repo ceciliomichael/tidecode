@@ -12,6 +12,7 @@ import { createProjectWatch, watchReferences } from './projectWatch'
 import { captureProjectFile, captureProjectFolder, createRecycleUndoStore, folderRenameDestination, importDroppedEntries, inspectCapturedEntry, recycleProjectEntry, renameProjectFile, renameProjectFolder, transferProjectFile } from './projectTransfer'
 import { createProjectEntry, ProjectDocumentConflict, readProjectDocument, saveProjectDocument } from './projectDocuments'
 import { readProjectImage } from './projectImage'
+import { exportProjectFile, inspectMarkdownFile } from './projectExport'
 import { markdownWebUrl } from '../../src/shared/markdownLinks'
 import { searchProject, type ProjectSearchSnapshot } from './projectSearch'
 import { replaceProjectMatches } from './projectReplace'
@@ -53,6 +54,7 @@ export function registerProjectIpc(rendererUrl: string) {
   const observed = new WeakSet<WebContents>()
   const mentions = new WeakMap<WebContents, { request: string; controller: AbortController }>()
   const findMentionFiles = createMentionFileFinder()
+  const exporting = new WeakSet<WebContents>()
   const transferring = new WeakSet<WebContents>()
   const documentSaves = new Map<string, Promise<unknown>>()
   const fileMutations = new Set<string>()
@@ -241,6 +243,44 @@ export function registerProjectIpc(rendererUrl: string) {
     inspectProjectFiles(await store.rootFor(id), paths))
   handle('file', 'Could not preview this file.', async (_event, id, relative) =>
     readProjectText(await store.rootFor(id), relative))
+
+  handle('inspect-markdown-file', 'Could not inspect this project file.', async (_event, id, relative) =>
+    inspectMarkdownFile(await store.rootFor(id), relative))
+
+  handle('export-file', 'Could not save this project file.', async (event, id, relative, options) => {
+    const owner = event.sender
+    if (exporting.has(owner)) throw new WorkspaceAccessError('A file save is already in progress.')
+    exporting.add(owner)
+    try {
+      const root = await store.rootFor(id)
+      return await exportProjectFile(root, relative, options, {
+        authorize: () => { trustedWindow(event) },
+        chooseDestination: async suggestedName => {
+          const result = await dialog.showSaveDialog(trustedWindow(event), {
+            title: 'Save project file',
+            defaultPath: path.join(app.getPath('downloads'), suggestedName),
+            properties: ['createDirectory', 'showOverwriteConfirmation'],
+          })
+          return result.canceled ? undefined : result.filePath
+        },
+        confirmReplace: async filename => {
+          const result = await dialog.showMessageBox(trustedWindow(event), {
+            type: 'warning',
+            title: 'Replace existing file?',
+            message: 'Replace ' + filename + '?',
+            detail: 'A file with this name already exists. Only replace it if you no longer need its current contents.',
+            buttons: ['Cancel', 'Replace'],
+            defaultId: 0,
+            cancelId: 0,
+            noLink: true,
+          })
+          return result.response === 1
+        },
+      })
+    } finally {
+      exporting.delete(owner)
+    }
+  })
 
   handle('markdown-web-link', 'Could not open this web link.', async (_event, id, value) => {
     await store.rootFor(id)

@@ -118,6 +118,9 @@ export interface ProjectBatchEntry { path: string; folder: boolean }
 export type ProjectClipboardPaste = { kind: 'internal' } | { kind: 'imported'; count: number } | { kind: 'empty' }
 export interface ProjectBatchOutcome { completed: (ProjectBatchEntry & { destination?: string })[]; error?: string }
 
+export interface MarkdownFileInfo { kind: 'text' | 'image' | 'artifact'; size: number }
+export type ProjectFileExport = { canceled: true } | { canceled: false; filename: string; bytes: number }
+
 export interface ProjectWorkspaceBridge {
   gitSnapshot: (projectId: string, knownHistory?: string) => Promise<WorkspaceResult<GitSnapshot<GitCommit[] | null>>>
   gitBranch: (projectId: string) => Promise<WorkspaceResult<string | null>>
@@ -164,6 +167,8 @@ export interface ProjectWorkspaceBridge {
   recycleFile: (projectId: string, token: string, confirmedName: string) => Promise<WorkspaceResult<void>>
   undoRecycleFile: (projectId: string) => Promise<WorkspaceResult<string>>
   createEntry: (projectId: string, parent: string, name: string, folder: boolean) => Promise<WorkspaceResult<string>>
+  inspectMarkdownFile: (projectId: string, relativePath: string) => Promise<WorkspaceResult<MarkdownFileInfo>>
+  saveProjectFile: (projectId: string, relativePath: string, options?: { suggestedName?: string }) => Promise<WorkspaceResult<ProjectFileExport>>
   openMarkdownWebLink: (projectId: string, url: string) => Promise<WorkspaceResult<void>>
   readImage: (projectId: string, relativePath: string) => Promise<WorkspaceResult<ProjectImage>>
   readDocument: (projectId: string, relativePath: string, purpose?: 'editor-preview') => Promise<WorkspaceResult<ProjectDocument>>

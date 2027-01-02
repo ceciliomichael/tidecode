@@ -21,6 +21,9 @@ import s from "./Markdown.module.css";
 export type {
   MarkdownProps,
   MarkdownTaskChange,
+  MarkdownHost,
+  MarkdownHostLinkProps,
+  MarkdownHostImageProps,
   MarkdownExtension,
   MarkdownHeading as MarkdownHeadingInfo,
 } from "./types";
@@ -33,6 +36,7 @@ export function Markdown({
   streaming = false,
   headingAnchors = true,
   components,
+  host,
   extensions = {},
   codeOptions,
   showDiagramSource,
@@ -64,6 +68,7 @@ export function Markdown({
     <div
       {...props}
       className={cx(s.markdown, className)}
+      data-markdown-root=""
       data-size={size}
       data-variant={variant}
       data-preserve-whitespace={preserveWhitespace || undefined}
@@ -80,6 +85,7 @@ export function Markdown({
           previews,
           preserveWhitespace,
           headingAnchors,
+          host,
         }}
       >
         <ReactMarkdown
@@ -90,7 +96,7 @@ export function Markdown({
             footnoteLabelProperties: { className: ["sr-only"] },
           }}
           skipHtml
-          urlTransform={(url, key) => safeMarkdownUrl(url, key === "src") ?? ""}
+          urlTransform={(url, key) => host ? url : safeMarkdownUrl(url, key === "src") ?? ""}
           components={{ ...markdownRenderers, ...components }}
         >
           {content}
