@@ -100,7 +100,7 @@ test('terminal output pages stay bounded and report discarded output',windows,as
     const prior=result.nextCursor
     result=await manager.monitor(scope,result.id,prior,0,signal)
     assert.notEqual(result.nextCursor,prior)
-    assert.ok(Buffer.byteLength(JSON.stringify(result))<16384)
+    assert.ok(Buffer.byteLength(JSON.stringify(result))<=256*1024)
     bytes+=Buffer.byteLength(text(result))
   }
   assert.ok(pages<50&&bytes<=256*1024)

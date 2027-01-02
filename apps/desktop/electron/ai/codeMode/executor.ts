@@ -7,7 +7,7 @@ import { isMcpFunctionName } from '../../../src/shared/mcpNames.ts'
 import type { CodeModeDispatch } from './registry.ts'
 
 const requireHere = createRequire(typeof __filename === 'string' ? __filename : import.meta.url)
-export const maxResultBytes = 16_384
+export const maxExecResultBytes = 256 * 1024
 
 // Bound nested structured data independently of source/string payload size.
 function validateJsonShape(value:unknown):void {
@@ -119,7 +119,7 @@ export async function executeCodeMode(code: unknown, dispatch: CodeModeDispatch,
     const operation = new AbortController()
     const worker = new Worker(workerSource, {
       eval: true, execArgv: [],
-      workerData: { code, modulePath: requireHere.resolve('quickjs-emscripten'), maxResultBytes },
+      workerData: { code, modulePath: requireHere.resolve('quickjs-emscripten'), maxResultBytes: maxExecResultBytes },
       resourceLimits: { maxOldGenerationSizeMb: 32, maxYoungGenerationSizeMb: 8 },
     })
     let finished = false, calls = 0, concurrentReads = 0
@@ -144,10 +144,10 @@ export async function executeCodeMode(code: unknown, dispatch: CodeModeDispatch,
     signal.addEventListener('abort', abort, { once: true })
     worker.on('error', () => error('Code Mode runtime failed.'))
     worker.on('exit', () => { if (!finished) error('Code Mode stopped unexpectedly.') })
-    const reply = (id: number, value: unknown) => {
+    const reply = (id: number, value: unknown, resultLimit = maxExecResultBytes) => {
       if (finished) return
       let json = JSON.stringify(value ?? null)
-      if (Buffer.byteLength(json) > maxResultBytes) json = JSON.stringify({ status: 'error', message: 'Tool result exceeds the output limit; request fewer results.' })
+      if (Buffer.byteLength(json) > resultLimit) json = JSON.stringify({ status: 'error', message: 'Tool result exceeds the output limit; request fewer results.' })
       else try{validateJsonShape(JSON.parse(json))}catch{json=JSON.stringify({status:'error',message:'Tool result exceeds the nesting or element budget. The operation may already have completed; verify before retrying.'})}
       completedResults.set(id,json)
       worker.postMessage({ kind: 'reply', id, json })
@@ -174,7 +174,7 @@ export async function executeCodeMode(code: unknown, dispatch: CodeModeDispatch,
           return
         }
         const values = completed.map(entry=>entry.value)
-        if (!incomplete && completed.length > 1 && Buffer.byteLength(JSON.stringify(values)) <= maxResultBytes) {
+        if (!incomplete && completed.length > 1 && Buffer.byteLength(JSON.stringify(values)) <= maxExecResultBytes) {
           settle(values)
           return
         }
@@ -191,7 +191,7 @@ export async function executeCodeMode(code: unknown, dispatch: CodeModeDispatch,
         // Prioritize failure details when the complete result exceeds its bound.
         for(const entry of [...failed,...completed.filter(item=>!failed.includes(item))]){
           const size=Buffer.byteLength(entry.json)+1
-          if(bytes+size>maxResultBytes-32){fallback.limited=true;continue}
+          if(bytes+size>maxExecResultBytes-32){fallback.limited=true;continue}
           fallback.results.push(entry.value);bytes+=size
         }
         settle(fallback)
@@ -199,7 +199,7 @@ export async function executeCodeMode(code: unknown, dispatch: CodeModeDispatch,
       }
       if (message?.kind === 'result') {
         try {
-          if (typeof message.value !== 'string' || Buffer.byteLength(message.value) > maxResultBytes) throw new Error()
+          if (typeof message.value !== 'string' || Buffer.byteLength(message.value) > maxExecResultBytes) throw new Error()
           const value=JSON.parse(message.value)
           validateJsonShape(value)
           settle(value)
@@ -222,8 +222,8 @@ export async function executeCodeMode(code: unknown, dispatch: CodeModeDispatch,
       if (readOnly) concurrentReads++
       const id = message.id
       const task = dispatch(message.name, envelope?.args, operation.signal, envelope?.options).then(
-        value => { if (value instanceof DeferredOperation) settle(value); else reply(id, value) },
-        () => reply(id, { status: 'error', message: 'Tool operation stopped.' }),
+        value => { if (value instanceof DeferredOperation) settle(value); else reply(id, value, maxExecResultBytes) },
+        () => reply(id, { status: 'error', code: 'TOOL_DISPATCH_FAILED', message: 'Tool operation could not complete or save its result. Inspect the current state before retrying.' }),
       ).finally(() => { if (readOnly) concurrentReads--; inFlight.delete(task) }).catch(() => error('Tool result could not be transferred.'))
       inFlight.add(task)
     }

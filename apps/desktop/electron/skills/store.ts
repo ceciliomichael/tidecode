@@ -6,6 +6,8 @@ import { inspectProjectTarget, parseProjectReference, readProjectBytes, sameEntr
 import { profileSubdirectory } from '../projects/profileStorage.ts'
 import { discoverGlobalSkillFolders, globalSkillReference, globalSkillRoot, globalSkillSources } from './globalSkills.ts'
 import { globalSkillSourceLabels } from '../../src/shared/skills.ts'
+import { maxExecResultBytes } from '../ai/codeMode/executor.ts'
+import { formatToolResultMarkdown } from '../ai/codeMode/resultMarkdown.ts'
 import type { SkillDraft, SkillsState, SkillCatalogResult } from '../../src/shared/skills.ts'
 
 // A standard YAML parser, restricted to data-only JSON-schema scalar/collection types.
@@ -289,14 +291,15 @@ export class SkillsStore {
       if(typeof cursor!=='string'||!new RegExp('^'+key+':[0-9]+$').test(cursor))throw new Error('Skill cursor is stale or invalid.')
       offset=Number(cursor.slice(key.length+1));if(offset>results.length)throw new Error('Invalid skill cursor.')
     }
-    const page:typeof results=[]
-    let bytes=0
-    for(const skill of results.slice(offset,offset+limit)){
-      const size=Buffer.byteLength(JSON.stringify(skill))+1
-      if(bytes+size>12000)break
-      page.push(skill);bytes+=size
+    const makePage=(count:number):SkillCatalogResult=>({kind:'skill-list',skills:results.slice(offset,offset+count),nextCursor:offset+count<results.length?key+':'+(offset+count):null})
+    let low=0,high=Math.min(limit,results.length-offset)
+    while(low<high){
+      const mid=Math.ceil((low+high)/2),json=JSON.stringify(makePage(mid))
+      if(Buffer.byteLength(json)<=maxExecResultBytes&&Buffer.byteLength(formatToolResultMarkdown(json))<=maxExecResultBytes)low=mid
+      else high=mid-1
     }
-    return {kind:'skill-list',skills:page,nextCursor:offset+page.length<results.length?key+':'+(offset+page.length):null}
+    if(!low&&offset<results.length)throw new Error('A skill entry exceeds the shared tool result limit.')
+    return makePage(low)
   }
   async resolveAlias(value:string){
     if(!/^@skills[\\/]/i.test(value))throw new Error('Use @skills/<name>/<path>.')

@@ -4,6 +4,9 @@ import { StringDecoder } from 'node:string_decoder'
 import { WindowsTerminalLauncher } from './windowsLauncher.ts'
 import type { Terminal } from '@xterm/headless'
 import { createTerminalScreen, currentScreen, TerminalTranscript, terminalInputBytes, validateTerminalInput } from './terminalScreen.ts'
+import { maxExecResultBytes } from '../codeMode/executor.ts'
+import { formatToolResultMarkdown } from '../codeMode/resultMarkdown.ts'
+type OutputPosition={seq:number;offset:number}
 
 export interface TerminalScope { owner:object; threadId:string; projectId:string; profileId:string; runId:string }
 export type TerminalState='starting'|'running'|'exited'|'stopped'|'failed'
@@ -75,31 +78,50 @@ export class AiTerminalProcesses {
       if(signal?.aborted)abort()
     })
   }
-  private cursor(s:Session,value?:string){
-    if(value===undefined)return 0
+  private cursor(s:Session,value?:string):OutputPosition{
+    if(value===undefined)return {seq:0,offset:0}
     let parsed:unknown
     try{parsed=JSON.parse(Buffer.from(value,'base64url').toString('utf8'))}catch{throw new Error('Invalid terminal cursor.')}
-    if(!Array.isArray(parsed)||parsed[0]!==s.id||!Number.isSafeInteger(parsed[1])||parsed[1]<0||parsed[1]>s.next)throw new Error('Invalid terminal cursor.')
-    return parsed[1] as number
+    if(!Array.isArray(parsed)||parsed[0]!==s.id||!Number.isSafeInteger(parsed[1])||parsed[1]<0||parsed[1]>s.next||
+        (parsed[2]!==undefined&&(!Number.isSafeInteger(parsed[2])||parsed[2]<0||parsed[2]>1000)))throw new Error('Invalid terminal cursor.')
+    const seq=parsed[1] as number,offset=parsed[2]??0
+    const chunk=s.output.find(item=>item.seq===seq)
+    if((seq===s.next&&offset)||(chunk&&(offset>=chunk.text.length||offset>0&&/[\uDC00-\uDFFF]/.test(chunk.text[offset])&&/[\uD800-\uDBFF]/.test(chunk.text[offset-1]))))throw new Error('Invalid terminal cursor.')
+    return {seq,offset}
   }
-  private page(s:Session,from:number){
+  private page(s:Session,from:OutputPosition){
     const earliest=s.output[0]?.seq??s.next
-    let next=Math.max(from,earliest),bytes=0
+    const initial:OutputPosition=from.seq<earliest?{seq:earliest,offset:0}:from
+    let lines=0
     const output:{stream:Output['stream'];text:string}[]=[]
+    const positions:OutputPosition[]=[initial]
     for(const chunk of s.output){
-      if(chunk.seq<next)continue
-      const entry={stream:chunk.stream,text:chunk.text}
-      const size=Buffer.byteLength(JSON.stringify(entry))+1
-      if(bytes+size>10000)break
-      output.push(entry);bytes+=size;next=chunk.seq+1
+      if(chunk.seq<initial.seq)continue
+      const start=chunk.seq===initial.seq?initial.offset:0
+      let end=chunk.text.length,newline=chunk.text.indexOf('\n',start)
+      while(newline>=0){
+        if(++lines===500){end=newline+1;break}
+        newline=chunk.text.indexOf('\n',newline+1)
+      }
+      output.push({stream:chunk.stream,text:chunk.text.slice(start,end)})
+      positions.push(end===chunk.text.length?{seq:chunk.seq+1,offset:0}:{seq:chunk.seq,offset:end})
+      if(lines>=500)break
     }
     const screen=s.terminal&&active(s)?currentScreen(s.terminal):''
-    // A text-only log is enough for typical commands. On redraws, cursor
-    // menus, or when polling after a prompt, provide the actual active screen.
-    const includeScreen=screen&&(s.terminal?.buffer.active.type==='alternate'||!output.map(item=>item.text).join('').replace(/\r\n/g,'\n').includes(screen))
-    return {id:s.id,status:s.status,exitCode:s.exitCode,shell:s.shell,cwd:s.cwd,
-      ...(s.shellNotice?{shellNotice:s.shellNotice}:{}),...(includeScreen?{screen}:{}),
-      output,nextCursor:Buffer.from(JSON.stringify([s.id,next])).toString('base64url'),hasMore:next<s.next,truncated:from<earliest}
+    const makePage=(count:number)=>{
+      const selected=output.slice(0,count),next=positions[count]
+      // The screen is separate from the incremental retained transcript.
+      const includeScreen=screen&&(s.terminal?.buffer.active.type==='alternate'||!selected.map(item=>item.text).join('').replace(/\r\n/g,'\n').includes(screen))
+      return {id:s.id,status:s.status,exitCode:s.exitCode,shell:s.shell,cwd:s.cwd,
+        ...(s.shellNotice?{shellNotice:s.shellNotice}:{}),...(includeScreen?{screen}:{}),
+        output:selected,nextCursor:Buffer.from(JSON.stringify([s.id,next.seq,next.offset])).toString('base64url'),hasMore:next.seq<s.next,truncated:from.seq<earliest}
+    }
+    const fits=(count:number)=>{const json=JSON.stringify(makePage(count));return Buffer.byteLength(json)<=maxExecResultBytes&&Buffer.byteLength(formatToolResultMarkdown(json))<=maxExecResultBytes}
+    if(fits(output.length))return makePage(output.length)
+    let low=0,high=output.length
+    while(low<high){const mid=Math.ceil((low+high)/2);if(fits(mid))low=mid;else high=mid-1}
+    if(!low&&output.length)throw new Error('Terminal output and metadata exceed the shared result limit.')
+    return makePage(low)
   }
   async start(scope:TerminalScope,command:string,cwd:string,waitMs:number,signal:AbortSignal){
     signal.throwIfAborted()
@@ -178,13 +200,13 @@ export class AiTerminalProcesses {
       if(s.status==='starting'){await this.stop(s);throw new Error('Terminal launcher did not acknowledge startup.')}
       const waitUntil=Date.now()+waitMs
       while(active(s)&&Date.now()<waitUntil)await this.wait(s,Math.max(1,waitUntil-Date.now()),signal)
-      return this.page(s,0)
+      return this.page(s,{seq:0,offset:0})
     }catch(error){await this.stop(s);throw error}
   }
   async monitor(scope:TerminalScope,id:string,cursor:string|undefined,waitMs:number,signal:AbortSignal){
     const s=this.get(scope,id),from=this.cursor(s,cursor)
     const deadline=Date.now()+waitMs
-    while(active(s)&&from>=s.next&&Date.now()<deadline)await this.wait(s,Math.max(1,deadline-Date.now()),signal)
+    while(active(s)&&from.seq>=s.next&&Date.now()<deadline)await this.wait(s,Math.max(1,deadline-Date.now()),signal)
     signal.throwIfAborted()
     return this.page(s,from)
   }
@@ -210,7 +232,7 @@ export class AiTerminalProcesses {
     })
   }
   async input(scope:TerminalScope,id:string,text:unknown,key:unknown,cursor:string|undefined,waitMs:number,signal:AbortSignal){
-    const s=this.get(scope,id),from=cursor===undefined?s.next:this.cursor(s,cursor),input=validateTerminalInput(text,key)
+    const s=this.get(scope,id),from=cursor===undefined?{seq:s.next,offset:0}:this.cursor(s,cursor),input=validateTerminalInput(text,key)
     signal.throwIfAborted()
     if(s.status!=='running'||s.stopRequested||s.inputPending)throw new Error('Terminal process is not accepting another input.')
     s.inputPending=true

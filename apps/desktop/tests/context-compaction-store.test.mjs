@@ -91,18 +91,25 @@ test('Compaction checkpoint and marker commit atomically, and its migration pres
    await store.begin(request('new'))
    const estimate={usedTokens:400,conversationTokens:300,systemTokens:100}
    await store.saveCompaction('new','profile',0,[{role:'user',content:'First summary'},{role:'user',content:'new'}],marker('first'),estimate)
-   // Filling the receipt budget causes the entire next save to roll back,
-   // preserving the last valid projection instead of an invisible checkpoint.
+   // Many tool receipts cannot block safe context compaction.
    for(let i=0;i<63;i++)await store.appendToolReceipt('new',{id:'ordinary'+i,label:'Inspected',kind:'list',path:'',entries:[]})
-   await assert.rejects(store.saveCompaction('new','profile',0,[{role:'user',content:'Should not be committed'}],marker('second'),{...estimate,usedTokens:900}),/activity limit/i)
+   const nextEstimate={...estimate,usedTokens:900}
+   await store.saveCompaction('new','profile',0,[{role:'user',content:'Second summary'},{role:'user',content:'new'}],marker('second'),nextEstimate)
    const raw=openRaw(home);const saved=raw.prepare('SELECT compaction_json,tool_receipts_json,provider_json,context_json FROM turns WHERE run_id=?').get('new')
    assert.equal(raw.prepare('PRAGMA user_version').get().user_version,10)
-   assert.match(saved.compaction_json,/First summary/);assert.doesNotMatch(saved.compaction_json,/Should not be committed/)
-   assert.equal(JSON.parse(saved.tool_receipts_json).filter(r=>r.kind==='compaction').length,1);assert.equal(saved.provider_json,null);assert.deepEqual(JSON.parse(saved.context_json),estimate);raw.close()
+   assert.match(saved.compaction_json,/Second summary/)
+   assert.equal(JSON.parse(saved.tool_receipts_json).filter(r=>r.kind==='compaction').length,2)
+   assert.equal(saved.provider_json,null);assert.deepEqual(JSON.parse(saved.context_json),nextEstimate)
+   // An actual invalid journal still rolls the entire attempted checkpoint back.
+   raw.prepare('UPDATE turns SET tool_receipts_json=? WHERE run_id=?').run('{}','new')
+   await assert.rejects(store.saveCompaction('new','profile',0,[{role:'user',content:'Should not be committed'},{role:'user',content:'new'}],marker('third'),{...estimate,usedTokens:1200}),/checkpoint|journal/i)
+   const after=raw.prepare('SELECT compaction_json,context_json FROM turns WHERE run_id=?').get('new')
+   assert.equal(after.compaction_json,saved.compaction_json);assert.equal(after.context_json,saved.context_json)
+   raw.prepare('UPDATE turns SET tool_receipts_json=? WHERE run_id=?').run(saved.tool_receipts_json,'new');raw.close()
    await done(store,'new')
    await store.close();store=new ChatStore(home)
    const trace=[];await store.begin(request('following'),undefined,undefined,trace)
-   assert.deepEqual(trace,[{role:'user',content:'First summary'},{role:'user',content:'new'},{role:'user',content:'following'}]);await done(store,'following')
+   assert.deepEqual(trace,[{role:'user',content:'Second summary'},{role:'user',content:'new'},{role:'user',content:'following'}]);await done(store,'following')
    // Corrupt checkpoints fail rather than falling back to a different history.
    const tamper=openRaw(home);const row=tamper.prepare('SELECT compaction_json FROM turns WHERE run_id=?').get('new');const altered=JSON.parse(row.compaction_json);altered.history[0].content='modified';tamper.prepare('UPDATE turns SET compaction_json=? WHERE run_id=?').run(JSON.stringify(altered),'new');tamper.close()
    await assert.rejects(store.branch('thread','following'),/checkpoint changed/)

@@ -10,16 +10,13 @@ import { createHash, randomUUID } from 'node:crypto'
 import { normalizeDiscoveryQuery, rankDiscovery } from './discovery.ts'
 import { discoverySummary, mcpExecUsage, builtinTypeScriptSignature, renderTypeScriptSignature, mcpOutputSchema, mcpResultSummary } from '../../../src/shared/discoveryPresentation.ts'
 import { DeferredOperation } from './approval.ts'
-import { maxResultBytes } from './executor.ts'
+import { maxExecResultBytes } from './executor.ts'
 import { prepareMutation, type PreparedMutation, type MutationName } from './mutations.ts'
 import type { ApprovalMode, MutationPreview, WorkspaceToolReceipt } from '../../../src/shared/ai.ts'
 import path from 'node:path'
-import { opendir } from 'node:fs/promises'
 import { inspectProjectTarget, parseProjectReference, readProjectDirectory, readProjectBytes, normalizeProjectLineEndings, sameEntry, WorkspaceAccessError, workspaceErrorMessage } from '../../projects/projectFilesystem.ts'
 import { readProjectDocument } from '../../projects/projectDocuments.ts'
-import { searchProject } from '../../projects/projectSearch.ts'
-import { createProjectRegexScanner } from '../../projects/projectRegexWorker.ts'
-import { excludedSearchDirectory } from '../../projects/searchExclusions.ts'
+import { searchWorkspacePage } from './searchWorkspacePage.ts'
 
 import { projectReference, location, absoluteToolPath, protectedMutationPath, protectControlRead, publicPath } from './locations.ts'
 export { projectReference } from './locations.ts'
@@ -76,19 +73,8 @@ function cursor(value: unknown, key: string) {
   } catch { fail('Invalid cursor.') }
 }
 const nextCursor = (key: string, after: unknown) => Buffer.from(JSON.stringify({ key, after })).toString('base64url')
-function boundedRows<T>(rows: T[], limit: number, budget = 12_000) {
-  const result: T[] = []
-  let bytes = 0
-  for (const row of rows) {
-    const size = Buffer.byteLength(JSON.stringify(row)) + 1
-    if (result.length >= limit || bytes + size > budget) break
-    result.push(row); bytes += size
-  }
-  return result
-}
-
 async function read(root: string, args: Record<string, unknown>, signal: AbortSignal, external=false, aliasDisplay?:string) {
-  fields(args, ['path', 'startLine', 'lineCount'])
+  fields(args, ['path', 'startLine', 'lineCount', 'startColumn'])
   const relative = projectReference(root, args.path)
   const parts = parseProjectReference(relative)
   let info: Awaited<ReturnType<typeof inspectProjectTarget>>['info']
@@ -107,100 +93,89 @@ async function read(root: string, args: Record<string, unknown>, signal: AbortSi
   if (info.isDirectory()) fail('This path is a directory. Use tools.list to list its files and folders.')
   const mediaType=visionMediaType(relative)
   if(mediaType) {
-    if(args.startLine!==undefined||args.lineCount!==undefined)fail('Image reads require only path, not line ranges.')
+    if(args.startLine!==undefined||args.lineCount!==undefined||args.startColumn!==undefined)fail('Image reads require only path, not line ranges.')
     if(info.size>maxImageSourceBytes)fail('Image exceeds the 32 MiB source limit.')
     const {bytes}=await readProjectBytes(root,relative,maxImageSourceBytes)
     signal.throwIfAborted()
     return readLocalImage((aliasDisplay??publicPath(root,relative,external)),bytes,mediaType,signal)
   }
   const startLine = integer(args.startLine, 1, 2_000_000)
-  const lineCount = integer(args.lineCount, 80, 500)
+  const lineCount = integer(args.lineCount, 500, 500)
   const document = await readProjectDocument(root, relative)
   signal.throwIfAborted()
   const lines = normalizeProjectLineEndings(document.text).split('\n')
   if (startLine > lines.length) fail('Start line is beyond the end of the file.')
-  const output: string[] = []
-  let bytes = 0
-  for (const line of lines.slice(startLine - 1, startLine - 1 + lineCount)) {
-    const size = Buffer.byteLength(JSON.stringify(line)) + 1
-    if (bytes + size > 12_000) break
-    output.push(line); bytes += size
+  const startColumn = integer(args.startColumn, 1, 2 * 1024 * 1024 + 1)
+  if (startColumn > lines[startLine - 1].length + 1) fail('Start column is beyond the end of the line.')
+  const selected = lines.slice(startLine - 1, startLine - 1 + lineCount)
+  selected[0] = selected[0].slice(startColumn - 1)
+  const base = {kind:'file' as const,path:(aliasDisplay??publicPath(root,relative,external)),startLine,totalLines:lines.length,revision:document.version,
+    ...(startColumn > 1 ? {startColumn} : {})}
+  const makePage = (text:string,count:number,nextStartColumn?:number) => {
+    const endLine=startLine+count-1
+    const nextStartLine=nextStartColumn!==undefined ? endLine : endLine < lines.length ? endLine + 1 : undefined
+    return {...base,text,endLine,limited:startLine>1||startColumn>1||nextStartLine!==undefined,
+      ...(nextStartLine!==undefined?{nextStartLine,...(nextStartColumn!==undefined?{nextStartColumn}:{})}:{})}
   }
-  if (!output.length) fail('The selected line is too long; use Search to locate a shorter snippet.')
-  const endLine = startLine + output.length - 1
-  return { kind: 'file' as const, path: (aliasDisplay??publicPath(root,relative,external)), text: output.join('\n'), startLine, endLine, totalLines: lines.length, revision: document.version, limited: startLine > 1 || endLine < lines.length }
+  // Only the shared exec output ceiling applies, including serialized
+  // metadata and the model's Markdown/fence overhead.
+  const fits = (page:ReturnType<typeof makePage>) => {
+    signal.throwIfAborted()
+    const json=JSON.stringify(page)
+    return Buffer.byteLength(json)<=maxExecResultBytes && Buffer.byteLength(formatToolResultMarkdown(json))<=maxExecResultBytes
+  }
+  const full=makePage(selected.join('\n'),selected.length)
+  if(fits(full))return full
+  let low=0,high=selected.length
+  while(low<high){
+    const mid=Math.ceil((low+high)/2)
+    if(fits(makePage(selected.slice(0,mid).join('\n'),mid)))low=mid
+    else high=mid-1
+  }
+  if(low)return makePage(selected.slice(0,low).join('\n'),low)
+  // Continue an exceptional giant line using a 1-based UTF-16 column.
+  const line=selected[0]
+  low=0;high=line.length
+  while(low<high){
+    const mid=Math.ceil((low+high)/2)
+    if(fits(makePage(line.slice(0,mid),1,startColumn+mid)))low=mid
+    else high=mid-1
+  }
+  if(low<line.length&&/[\uD800-\uDBFF]/.test(line[low-1]))low--
+  if(!low)throw new WorkspaceAccessError('Execution result budget is too small to return this line and its continuation metadata.')
+  return makePage(line.slice(0,low),1,startColumn+low)
 }
 
 async function listDirectory(root: string, relative: string, args: Record<string, unknown>, signal: AbortSignal, external=false, aliasDisplay?:string) {
   fields(args, ['path', 'limit', 'cursor'])
-  const limit = integer(args.limit, 100, 256)
+  const limit = integer(args.limit, 100, 500)
   const key = 'directory:' + (aliasDisplay??absoluteToolPath(root,relative))
-  const page = await readProjectDirectory(root, relative, cursor(args.cursor, key))
+  const after=cursor(args.cursor,key)
+  const page = await readProjectDirectory(root, relative, after)
   signal.throwIfAborted()
-  // Bound both count and bytes, retaining the opaque continuation cursor.
-  const entries = boundedRows(await withLineCounts(root,relative,boundedRows(page.entries,limit),signal,!!aliasDisplay),limit)
-  return { kind: 'directory' as const, path: (aliasDisplay??publicPath(root,relative,external)), entries, nextCursor: page.limited || entries.length < page.entries.length ? nextCursor(key, entries.at(-1)) : null }
+  const candidates=await withLineCounts(root,relative,page.entries.slice(0,limit),signal,!!aliasDisplay)
+  const makePage=(count:number)=>({kind:'directory' as const,path:(aliasDisplay??publicPath(root,relative,external)),entries:candidates.slice(0,count),continued:after!==undefined,nextCursor:page.limited||count<page.entries.length?nextCursor(key,candidates[count-1]):null})
+  let low=0,high=candidates.length
+  while(low<high){
+    const mid=Math.ceil((low+high)/2),json=JSON.stringify(makePage(mid))
+    if(Buffer.byteLength(json)<=maxExecResultBytes&&Buffer.byteLength(formatToolResultMarkdown(json))<=maxExecResultBytes)low=mid
+    else high=mid-1
+  }
+  if(!low&&candidates.length)fail('A directory entry exceeds the shared result limit.')
+  return makePage(low)
 }
 
-async function findNames(root: string, relative: string, query: string, regex: boolean, caseSensitive: boolean, limit: number, signal: AbortSignal) {
-  const folders = [parseProjectReference(relative)], names: string[] = []
-  let visited = 0, bytes = 0, limited = false
-  const deadline = Date.now() + 3000
-  outer: while (folders.length) {
-    signal.throwIfAborted()
-    const parts = folders.pop()!
-    const { target, info } = await inspectProjectTarget(root, parts)
-    if (info.isFile()) { names.push(parts.join('/')); continue }
-    const dir = await opendir(target)
-    for await (const entry of dir) {
-      signal.throwIfAborted()
-      if (++visited > 12_000 || Date.now() > deadline) { limited = true; break outer }
-      if (entry.isSymbolicLink() || entry.name.startsWith('.tidecode-save-')) continue
-      const child = [...parts, entry.name]
-      const ref = child.join('/')
-      try { parseProjectReference(ref) } catch { continue }
-      if (entry.isDirectory() && !excludedSearchDirectory(entry.name)) folders.push(child)
-      else if (entry.isFile()) {
-        names.push(ref); bytes += Buffer.byteLength(ref) + 1
-        if (bytes > 512_000) { limited = true; break outer }
-      }
-    }
-  }
-  if (regex) {
-    const flags = caseSensitive ? 'gud' : 'giud'
-    try { new RegExp(query, flags) } catch { fail('Invalid regular expression.') }
-    const scanner = createProjectRegexScanner(query, flags, signal)
-    try {
-      const found = await scanner.scan(names.join('\n'), 12_001)
-      const matching = [...new Set(found.map(item => names[item.line - 1]).filter(Boolean))]
-      const matches = boundedRows(matching.map(path => ({ path })), limit)
-      return { matches, limited: limited || matching.length > matches.length || found.length >= 12_001 }
-    } finally { scanner.stop() }
-  }
-  const term = caseSensitive ? query : query.toLowerCase()
-  const matching = names.filter(name => (caseSensitive ? name : name.toLowerCase()).includes(term))
-  const matches = boundedRows(matching.map(path => ({ path })), limit)
-  return { matches, limited: limited || matching.length > matches.length }
-}
-async function search(root: string, args: Record<string, unknown>, signal: AbortSignal) {
-  fields(args, ['query', 'path', 'mode', 'regex', 'caseSensitive', 'limit'])
+async function search(root: string, args: Record<string, unknown>, signal: AbortSignal, external=false) {
+  fields(args, ['query', 'path', 'mode', 'regex', 'caseSensitive', 'limit', 'cursor'])
   const query = string(args.query, 'query', 256)
   if (!query.trim() || /[\r\n]/.test(query)) fail('Enter a single search query.')
   const relative = projectReference(root, args.path ?? '')
   const regex = bool(args.regex), caseSensitive = bool(args.caseSensitive)
-  const limit = integer(args.limit, 20, 100)
+  const limit = integer(args.limit, 20, 500)
   const mode = args.mode ?? 'content'
-  if (mode === 'files') return findNames(root, relative, query, regex, caseSensitive, limit, signal)
-  if (mode !== 'content') fail('Unknown search mode.')
-  const { target, info } = await inspectProjectTarget(root, parseProjectReference(relative))
-  const { results } = await searchProject(info.isDirectory() ? target : root, query, { matchCase: caseSensitive, wholeWord: false, regex }, signal, undefined, 'auto', info.isFile() ? relative : undefined)
-  signal.throwIfAborted()
-  const candidates = results.matches.slice(0, limit).map(m => ({
-    path: info.isDirectory() && relative ? relative + '/' + m.path : m.path,
-    line: m.line, column: m.column, text: m.before + m.match + m.after,
-  }))
-  const matches = boundedRows(candidates, limit)
-  return { matches, limited: results.limited || results.matches.length > matches.length }
+  if(mode!=='files'&&mode!=='content')fail('Unknown search mode.')
+  const continuation=args.cursor===undefined?undefined:string(args.cursor,'cursor',8192)
+  return searchWorkspacePage(root,{path:relative,query,regex,caseSensitive,limit,mode:mode as 'files'|'content',cursor:continuation,external},signal)
 }
 
 export type CodeModeDispatch = (name: string, args: unknown, signal: AbortSignal, options?: unknown) => Promise<unknown>
@@ -280,9 +255,9 @@ export function createWorkspaceRegistry(rootForProject: () => Promise<string|nul
             : 'inputSchema' in contract
               ? {name:contract.name,category:contract.category,usage:mcpExecUsage(contract.description,contract.inputSchema,contract.example.code,mcpResultSummary,mcpOutputSchema(contract.outputSchema))}
               : contract
-          if(('usage' in publicContract && typeof publicContract.usage==='string' && Buffer.byteLength(publicContract.usage)>16000) ||
-             ('signature' in publicContract && typeof publicContract.signature==='string' && Buffer.byteLength(publicContract.signature)>16000))
-            fail('This function has too many parameter details for Code Mode.')
+          if(('usage' in publicContract && typeof publicContract.usage==='string' && Buffer.byteLength(publicContract.usage)>maxExecResultBytes) ||
+             ('signature' in publicContract && typeof publicContract.signature==='string' && Buffer.byteLength(publicContract.signature)>maxExecResultBytes))
+            fail('This function contract exceeds the shared execution result ceiling.')
           return publicContract
         })
         const described=entries.map(item=>({kind:'tool-description' as const,...item}))
@@ -290,7 +265,7 @@ export function createWorkspaceRegistry(rootForProject: () => Promise<string|nul
         const grouped=group==='terminal'||group==='skills'
         const result=multiple?{kind:'tool-descriptions' as const,category:'batch' as const,tools:described}:
           grouped?{kind:'tool-descriptions' as const,category:group,tools:described}:described[0]
-        if(Buffer.byteLength(JSON.stringify(result))>maxResultBytes)fail('Descriptions exceed the tool result budget. Describe fewer functions per call.')
+        if(Buffer.byteLength(JSON.stringify(result))>maxExecResultBytes)fail('Descriptions exceed the tool result budget. Describe fewer functions per call.')
         // Preserve one UI receipt per independent contract or related group.
         // The provider still receives one complete deduplicated result.
         const publishedGroups=new Set<string>()
@@ -609,8 +584,7 @@ export function createWorkspaceRegistry(rootForProject: () => Promise<string|nul
         }
         return result
       }
-      const result = await search(root, scopedArgs, signal)
-      if(external)result.matches=result.matches.map(match=>({...match,path:publicPath(root,match.path,true)}))
+      const result = await search(root, scopedArgs, signal,external)
       await onReceipt?.({ id: randomUUID(), label: 'Searched ' + String(args.query).slice(0, 100), kind: 'search',
         summary: result.matches.length + ' matches' + (result.limited ? ' (limited)' : ''), matches: result.matches, limited: result.limited })
       return result

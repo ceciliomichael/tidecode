@@ -11,7 +11,7 @@ const fields = (value: RecordValue, names: readonly string[]) => names.filter(na
 // Select a fence longer than any matching run in the literal payload. Do not
 // alter source file content, terminal whitespace, or data that resembles Markdown.
 function fenced(text: string, language = 'text') {
-  const length=(marker:string)=>Math.max(3, ...(text.match(new RegExp(marker+'+', 'g'))??[]).map(run=>run.length+1))
+  const length=(marker:string)=>{let longest=3;for(const match of text.matchAll(new RegExp(marker+'+', 'g')))longest=Math.max(longest,match[0].length+1);return longest}
   const backtick=length('`'), tilde=length('~')
   const fence=backtick<=tilde?'`'.repeat(backtick):'~'.repeat(tilde)
   return fence+language+'\n'+text+(text.endsWith('\n')?'':'\n')+fence
@@ -135,31 +135,35 @@ function format(value: unknown, depth = 0): string {
   }
   if (value.kind==='directory' && typeof value.path==='string' && Array.isArray(value.entries) &&
       value.entries.every(entry=>record(entry)&&typeof entry.name==='string'&&typeof entry.kind==='string'&&hasOnly(entry,['name','kind','totalLines'])) &&
-      (value.nextCursor===null||typeof value.nextCursor==='string') && hasOnly(value,['kind','path','entries','nextCursor'])) {
+      (value.nextCursor===null||typeof value.nextCursor==='string') && (value.continued===undefined||typeof value.continued==='boolean') && hasOnly(value,['kind','path','entries','nextCursor','continued'])) {
     const complete=value.nextCursor===null
     return rendered('## Directory listing',[
       field('path',value.path||'.'),
-      complete?'Complete listing: '+value.entries.length+(value.entries.length===1?' entry.':' entries.')+' Unlisted names are absent at read time.':
+      complete?(value.continued===true?'Final listing page: '+value.entries.length+(value.entries.length===1?' entry.':' entries.')+' Earlier entries were returned in previous pages.':value.continued===false?'Complete listing: '+value.entries.length+(value.entries.length===1?' entry.':' entries.')+' All visible entries returned.':'Listing page: '+value.entries.length+(value.entries.length===1?' entry.':' entries.')+' No continuation cursor; earlier pages may exist.'):
         'Partial listing: '+value.entries.length+(value.entries.length===1?' entry.':' entries.')+' Follow nextCursor for the rest.',
       ...value.entries.map(entry=>'- '+(entry.kind==='file'?'File':entry.kind==='directory'?'Folder':scalar(entry.kind))+': '+scalar(entry.name)+(entry.kind==='file'&&Number.isSafeInteger(entry.totalLines)&&(entry.totalLines as number)>=1?' ('+entry.totalLines+' lines)':'')),
-      ...(!value.entries.length?[complete?'Directory is empty.':'No entries on this page.']:[]),field('nextCursor',value.nextCursor)
+      ...(!value.entries.length?[complete&&value.continued===false?'Directory is empty.':'No entries on this page.']:[]),field('nextCursor',value.nextCursor)
     ])
   }
-  if (value.kind==='file'&&typeof value.text==='string'&&hasOnly(value,['kind','path','text','startLine','endLine','totalLines','revision','limited'])) {
+  if (value.kind==='file'&&typeof value.text==='string'&&hasOnly(value,['kind','path','text','startLine','endLine','totalLines','revision','limited','startColumn','nextStartLine','nextStartColumn'])) {
     return rendered('## File read',[
       ...fields(value,['path','revision']),
       'Lines '+scalar(value.startLine)+'–'+scalar(value.endLine)+' of '+scalar(value.totalLines)+(value.limited?' (partial).':'.'),
+      ...fields(value,['startColumn','nextStartLine','nextStartColumn']),
       '',fenced(value.text)
     ])
   }
   if (value.kind==='image'&&hasOnly(value,['kind','path','mediaType','width','height','byteLength','original'])) {
     return rendered('## Image read',[...fields(value,['path','mediaType','width','height']),...(record(value.original)?[field('original',value.original),'Normalized still preview for vision; source file unchanged. Fine detail, metadata or animation frames may be omitted.']:[])])
   }
-  if (Array.isArray(value.matches)&&typeof value.limited==='boolean'&&hasOnly(value,['matches','limited'])&&
+  if (Array.isArray(value.matches)&&typeof value.limited==='boolean'&&hasOnly(value,['matches','limited','nextCursor','skippedFiles'])&&
       value.matches.every(entry=>record(entry)&&typeof entry.path==='string'&&hasOnly(entry,['path','line','column','text']))) {
     return rendered('## Search results',[
       value.matches.length+(value.matches.length===1?' match':' matches')+(value.limited?' (limited).':'.'),
-      ...value.matches.map(entry=>'- '+scalar(entry.path)+(entry.line!==undefined?' line '+scalar(entry.line)+(entry.column!==undefined?':'+scalar(entry.column):''):'')+(entry.text!==undefined?' — '+scalar(entry.text):''))
+      ...value.matches.map(entry=>'- '+scalar(entry.path)+(entry.line!==undefined?' line '+scalar(entry.line)+(entry.column!==undefined?':'+scalar(entry.column):''):'')+(entry.text!==undefined?' — '+scalar(entry.text):'')),
+        ...(typeof value.skippedFiles==='number'&&value.skippedFiles>0?[value.skippedFiles+' file(s) could not be searched safely (oversized, unavailable, or unsupported text).']:[]),
+        ...(Object.hasOwn(value,'nextCursor')?[field('nextCursor',value.nextCursor)]:[]),
+        ...(typeof value.nextCursor==='string'?['Follow nextCursor to continue this search.']:[])
     ])
   }
   if (typeof value.id==='string'&&typeof value.status==='string'&&Array.isArray(value.output)&&

@@ -9,6 +9,8 @@ import type { Client, Tool, Transport } from '@modelcontextprotocol/client'
 import type { McpServerConfig, McpServerInput, McpState } from '../../src/shared/mcp.ts'
 import { parseMcpJson, validateConfig } from './configuration.ts'
 import { ImageRead, maxImageBytes } from '../ai/codeMode/imageRead.ts'
+import { maxExecResultBytes } from '../ai/codeMode/executor.ts'
+import { formatToolResultMarkdown } from '../ai/codeMode/resultMarkdown.ts'
 import type { McpConfigStore } from './store.ts'
 
 const timeout=30_000
@@ -262,31 +264,26 @@ export class McpManager {
     combined.throwIfAborted()
     // Never send opaque base64 media or huge payloads into QuickJS/history.
     if(!('content' in result))return {kind:'mcp',status:'error',message:'The server requested additional input, which is not supported.'}
-    const value:{kind:'mcp';status:'ok'|'error';content:string[];structuredContent?:unknown;images?:ImageRead[];limited?:boolean}={kind:'mcp',status:result.isError?'error':'ok',content:[]}
-    // Prefer the structured value once; many MCP servers repeat it as text.
-    // Retain nonduplicate text and explicit limits. Never remove the only copy.
-    if(result.structuredContent!==undefined){
-      if(Buffer.byteLength(JSON.stringify({...value,structuredContent:result.structuredContent}))<=12000)value.structuredContent=result.structuredContent
-      else value.limited=true
-    }
+    const value:{kind:'mcp';status:'ok'|'error';content:string[];structuredContent?:unknown;images?:ImageRead[];limited?:boolean;message?:string}={kind:'mcp',status:result.isError?'error':'ok',content:[]}
+    const props=contract.inputSchema.properties
+    const options=props&&typeof props==='object'&&!Array.isArray(props)?Object.keys(props):[]
+    const paging=options.filter(name=>/^(?:cursor|nextCursor|continuationToken|pageToken|nextPageToken|page|pageSize|perPage|limit|offset|maxResults|page_size|per_page|continuation_token|page_token|max_results)$/i.test(name))
+    const tooLarge=()=>({kind:'mcp' as const,status:'error' as const,limited:true,message:'The MCP result exceeds the shared output safety limit. '+(paging.length?'This tool declares paging parameters ('+paging.join(', ')+'); request a smaller page using its actual contract.':'This tool declares no pagination parameters; TideCode cannot fabricate a continuation.')+' External effects may already have occurred; verify before retrying.'})
+    if(result.structuredContent!==undefined)value.structuredContent=result.structuredContent
+    let bytes=Buffer.byteLength(JSON.stringify(value))
+    if(bytes>maxExecResultBytes)return tooLarge()
     const duplicateText=(text:string)=>{
-      if(value.structuredContent===undefined||text.length>24000)return false
+      if(value.structuredContent===undefined||text.length>maxExecResultBytes)return false
       try{return isDeepStrictEqual(JSON.parse(text),value.structuredContent)}catch{return false}
     }
-    let imageBytes=0
+    let imageBytes=0,overflow=false
     const append=(text:string)=>{
-      const available=12000-Buffer.byteLength(JSON.stringify(value))-4
-      if(available<=0){value.limited=true;return}
-      if(Buffer.byteLength(JSON.stringify(text))<=available){value.content.push(text);return}
-      // Preserve a useful literal prefix, without truncating in the middle of a
-      // surrogate pair or claiming the complete response was delivered.
-      let lo=0,hi=Math.min(text.length,available)
-      while(lo<hi){const mid=Math.ceil((lo+hi)/2);if(Buffer.byteLength(JSON.stringify(text.slice(0,mid)))<=available)lo=mid;else hi=mid-1}
-      if(lo&&/[\uD800-\uDBFF]/.test(text[lo-1]))lo--
-      if(lo)value.content.push(text.slice(0,lo))
-      value.limited=true
+      bytes+=Buffer.byteLength(JSON.stringify(text))+1
+      if(bytes>maxExecResultBytes){overflow=true;return}
+      value.content.push(text)
     }
-    for(const item of (result.content??[]).slice(0,128)){
+    for(const item of result.content??[]){
+      if(overflow)return tooLarge()
       if(item.type==='image'){
         const extensions:Record<string,string>={'image/png':'png','image/jpeg':'jpg','image/webp':'webp','image/gif':'gif'}
         const ext=extensions[item.mimeType]
@@ -302,9 +299,12 @@ export class McpManager {
       }else if(item.type==='text'){if(!duplicateText(item.text))append(item.text)}
       else if(item.type==='resource'&&'text' in item.resource)append(item.resource.text)
       else if(item.type==='resource_link')append('[Resource: '+item.uri+']')
-      else append('[MCP '+item.type+' content omitted]')
+      else {append('[MCP '+item.type+' content omitted]');value.limited=true}
     }
-    if((result.content?.length??0)>128)value.limited=true
+    if(overflow)return tooLarge()
+    if(value.limited)value.message='Some image or resource content could not be represented safely; no continuation was invented.'
+    const serialized=JSON.stringify(value)
+    if(Buffer.byteLength(serialized)>maxExecResultBytes||Buffer.byteLength(formatToolResultMarkdown(serialized))>maxExecResultBytes)return tooLarge()
     return value
   }
 }

@@ -4,14 +4,17 @@ import {formatToolResultMarkdown} from '../electron/ai/codeMode/resultMarkdown.t
 import {materializeReadImages} from '../electron/ai/codeMode/visionTransport.ts'
 
 const render=value=>formatToolResultMarkdown(JSON.stringify(value))
-const dir={kind:'directory',path:'',entries:[{name:'AGENTS.md',kind:'file'},{name:'src',kind:'directory'}],nextCursor:null}
+const dir={kind:'directory',path:'',continued:false,entries:[{name:'AGENTS.md',kind:'file'},{name:'src',kind:'directory'}],nextCursor:null}
 test('Directory Read distinguishes empty, complete and paginated listings without inventing absence',()=>{
-  assert.equal(render(dir), '## Directory listing\n- path: "."\nComplete listing: 2 entries. Unlisted names are absent at read time.\n- File: "AGENTS.md"\n- Folder: "src"\n- nextCursor: null')
+  assert.equal(render(dir), '## Directory listing\n- path: "."\nComplete listing: 2 entries. All visible entries returned.\n- File: "AGENTS.md"\n- Folder: "src"\n- nextCursor: null')
   assert.match(render({...dir,entries:[]}),/Complete listing: 0 entries[\s\S]*Directory is empty/)
   const partial=render({...dir,nextCursor:'opaque-cursor'})
   assert.match(partial,/Partial listing: 2 entries/)
   assert.match(partial,/Follow nextCursor for the rest./)
   assert.doesNotMatch(partial,/are absent/)
+  const finalPage=render({...dir,continued:true})
+  assert.match(finalPage,/Final listing page: 2 entries[\s\S]*Earlier entries were returned/)
+  assert.doesNotMatch(finalPage,/Unlisted names are absent/)
   assert.match(partial,/- nextCursor: "opaque-cursor"/)
 })
 test('directory and skill metadata print counts beside known text files',()=>{

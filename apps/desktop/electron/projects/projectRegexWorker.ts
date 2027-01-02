@@ -16,7 +16,7 @@ export interface RegexScanMatch {
 const script = String.raw`
 const { parentPort, workerData } = require('node:worker_threads')
 const expression = new RegExp(workerData.source, workerData.flags)
-parentPort.on('message', ({text, limit}) => {
+parentPort.on('message', ({text, limit, fromOffset}) => {
   const results = []
   for (let offset = 0, line = 1; offset <= text.length; line++) {
     const newline = text.indexOf('\n', offset)
@@ -24,6 +24,7 @@ parentPort.on('message', ({text, limit}) => {
     const value = text.slice(offset, end)
     expression.lastIndex = 0
     for (const match of value.matchAll(expression)) {
+      if (offset + match.index < fromOffset) continue
       const absolute = range => range ? [offset + range[0], offset + range[1]] : undefined
       results.push({
         line, column: match.index + 1, length: match[0].length, offset: offset + match.index,
@@ -52,7 +53,7 @@ export function createProjectRegexScanner(source: string, flags: string, signal:
     rejectPending?.()
   })
 
-  async function scan(text: string, limit: number): Promise<RegexScanMatch[]> {
+  async function scan(text: string, limit: number, fromOffset=0): Promise<RegexScanMatch[]> {
     if (signal.aborted) throw new ProjectRegexScanError('Search canceled.')
     if (failed) throw new ProjectRegexScanError('Regex search is unavailable.')
     return new Promise<RegexScanMatch[]>((resolve, reject) => {
@@ -72,7 +73,7 @@ export function createProjectRegexScanner(source: string, flags: string, signal:
       rejectPending = () => { cleanup(); reject(new ProjectRegexScanError('Regex search stopped before it could finish.')) }
       signal.addEventListener('abort', abort, { once: true })
       worker.once('message', receive)
-      try { worker.postMessage({ text, limit }) } catch { cleanup(); reject(new ProjectRegexScanError('Regex search stopped before it could finish.')) }
+      try { worker.postMessage({ text, limit, fromOffset }) } catch { cleanup(); reject(new ProjectRegexScanError('Regex search stopped before it could finish.')) }
     })
   }
   return { scan, stop }

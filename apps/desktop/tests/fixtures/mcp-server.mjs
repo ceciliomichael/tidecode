@@ -22,6 +22,7 @@ export async function respond(request){
       if(args?.text==='duplicate')return reply({content:[{type:'text',text:'{\n  "answer": 42\n}'},{type:'text',text:'Additional note'}],structuredContent:{answer:42}})
       if(args?.text==='route-list')return reply({content:[{type:'text',text:JSON.stringify({result:[{subdomain:'fixture-route',destination:'http://127.0.0.1:1234/',enabled:true,id:'fixture-id'}]})}]})
       if(args?.text==='large')return reply({content:[{type:'text',text:'a'.repeat(20000)}]})
+      if(args?.text==='oversized')return reply({content:[{type:'text',text:'a'.repeat(300000)}]})
       if(args?.text==='catalog-changed')tools.push({name:'notified_tool',description:'New tool after notification',inputSchema:{type:'object'}})
       return reply({content:[{type:'text',text:name+':'+args?.text}],...(args?.text==='error'?{isError:true}:{})})
     }

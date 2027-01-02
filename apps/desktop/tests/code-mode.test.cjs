@@ -70,6 +70,55 @@ test('discovery, bounded directory pages, scoped Read and Search, and traversal 
   } catch (error) { if (error.code !== 'EPERM') throw error }
 })
 
+test('Read returns 500 ordinary lines through Python and JavaScript, with giant-line continuation', async t => {
+  const root = await fixture(t)
+  const {executeCodeMode,executePythonCodeMode}=await executor
+  const dispatch=(await registry).createReadOnlyRegistry(async()=>root)
+  const lines=Array.from({length:600},(_,i)=>'line '+i+' '+('ordinary source code '.repeat(20)))
+  await writeFile(path.join(root,'source.txt'),lines.join('\n'))
+  for(const [execute,code] of [[executePythonCodeMode,'return tools.read(path="source.txt")'],[executeCodeMode,'return await tools.read({path:"source.txt",lineCount:500})']]){
+    const result=await execute(code,dispatch,abort())
+    assert.equal(result.kind,'file',JSON.stringify(result).slice(0,200))
+    assert.equal(result.text,lines.slice(0,500).join('\n'))
+    assert.equal(result.endLine,500)
+    assert.equal(result.nextStartLine,501)
+    assert.equal(result.nextStartColumn,undefined)
+  }
+  const giant='a'.repeat(262000)+'\u{1F600}'+'\\'.repeat(180000)+'done'
+  await writeFile(path.join(root,'large.txt'),giant+'\nsecond line')
+  let line=1,column=1,joined=''
+  for(let i=0;i<5;i++){
+    const result=await executePythonCodeMode('return tools.read(path="large.txt", startLine='+line+', startColumn='+column+', lineCount=1)',dispatch,abort())
+    assert.equal(result.kind,'file',JSON.stringify(result).slice(0,200))
+    assert.ok(!/[\uD800-\uDBFF]$/.test(result.text))
+    joined+=result.text
+    if(result.nextStartLine===2){assert.equal(result.nextStartColumn,undefined);break}
+    assert.equal(result.nextStartLine,1);assert.ok(result.nextStartColumn>column)
+    line=result.nextStartLine;column=result.nextStartColumn
+  }
+  assert.equal(joined,giant)
+  const final=await dispatch('read',{path:'large.txt',startLine:2,lineCount:1},abort())
+  assert.equal(final.text,'second line');assert.equal(final.nextStartLine,undefined)
+  const {formatToolResultMarkdown}=await import('../electron/ai/codeMode/resultMarkdown.ts')
+  const formatted=formatToolResultMarkdown(JSON.stringify(await dispatch('read',{path:'large.txt',lineCount:1},abort())))
+  assert.match(formatted,/## File read/);assert.match(formatted,/nextStartColumn/)
+})
+test('a receipt persistence failure is not reported as a stopped tool', async t=>{
+  const root=await fixture(t)
+  const dispatch=(await registry).createReadOnlyRegistry(async()=>root,async()=>{throw new Error('Tool activity limit reached.')})
+  const {executePythonCodeMode}=await executor
+  const result=await executePythonCodeMode('return tools.read(path="src/theme.ts")',dispatch,abort())
+  assert.equal(result.code,'TOOL_DISPATCH_FAILED')
+  assert.match(result.message,/save its result/)
+  const controller=new AbortController()
+  const pending=executePythonCodeMode('return tools.read(path="src/theme.ts")',async(_name,_args,signal)=>{
+    await new Promise(resolve=>signal.addEventListener('abort',resolve,{once:true}))
+    signal.throwIfAborted()
+  },controller.signal)
+  setTimeout(()=>controller.abort(),100)
+  await assert.rejects(pending,/aborted/i)
+})
+
 test('directory line counts match read, refresh after edits, and skip binary or large files', async t => {
   const root=await fixture(t)
   const dispatch=(await registry).createReadOnlyRegistry(async()=>root)
@@ -705,7 +754,7 @@ test('List enumerates directories with bounded paging; Read accepts only files',
   assert.equal((await (await executor).executeCodeMode('return JSON.parse(await __tidecodeInvoke("dir",JSON.stringify({args:{path:"many"}})))',dispatch,abort())).status,'error')
   assert.equal((await dispatch('read',{path:'../'},abort())).status,'error')
   assert.equal((await dispatch('list',{path:'src',cursor:first.nextCursor},abort())).status,'error')
-  assert.equal((await dispatch('list',{path:'many',limit:257},abort())).status,'error')
+  assert.equal((await dispatch('list',{path:'many',limit:501},abort())).status,'error')
 })
 
 test('both provider streams close reasoning when tool arguments start, before any workspace dispatch', async t => {
@@ -879,9 +928,9 @@ test('Describe accepts an array, returns each contract once, and keeps mixed MCP
   const root=await fixture(t)
   const [{createWorkspaceRegistry},{executeCodeMode},{mcpFunctionName},{formatToolResultMarkdown}]=await Promise.all([registry,executor,import('../src/shared/mcpNames.ts'),import('../electron/ai/codeMode/resultMarkdown.ts')])
   const remote=mcpFunctionName('Example','read.file')
-  const bigA=mcpFunctionName('Example','large_a'),bigB=mcpFunctionName('Example','large_b')
+  const bigA=mcpFunctionName('Example','large_a'),bigB=mcpFunctionName('Example','large_b'),hugeA=mcpFunctionName('Example','huge_a'),hugeB=mcpFunctionName('Example','huge_b')
   const mcpContract=(name,description)=>({name,category:'mcp',description,inputSchema:{type:'object'},...(name===remote?{outputSchema:{type:'object',properties:{text:{type:'string'}},required:['text']}}:{}),example:{code:'return await tools.'+name+'({})'}})
-  const mcp={contracts:()=>[mcpContract(remote,'Read remote file.'),mcpContract(bigA,'A'.repeat(9000)),mcpContract(bigB,'B'.repeat(9000))]}
+  const mcp={contracts:()=>[mcpContract(remote,'Read remote file.'),mcpContract(bigA,'A'.repeat(9000)),mcpContract(bigB,'B'.repeat(9000)),mcpContract(hugeA,'A'.repeat(140000)),mcpContract(hugeB,'B'.repeat(140000))]}
   const policy={mode:'Manual',ask:async()=>assert.fail(),apply:async()=>assert.fail(),recycle:async()=>assert.fail()}
   const receipts=[]
   const {dispatch}=createWorkspaceRegistry(async()=>root,async receipt=>receipts.push(receipt),policy,8192,undefined,{manager:{},scope:{}},mcp,{})
@@ -901,11 +950,13 @@ test('Describe accepts an array, returns each contract once, and keeps mixed MCP
   assert.match(remoteDescription,/Returns: MCP result wrapper/)
   assert.match(remoteDescription,/Return type:.*structuredContent\?: \{text: string\}/)
   assert.equal((await dispatch('describe',{name:'read'},abort())).kind,'tool-description')
+  const larger=await executeCodeMode('return await tools.describe({name:'+JSON.stringify([bigA,bigB])+'})',dispatch,abort())
+  assert.deepEqual(larger.tools.map(t=>t.name),[bigA,bigB],'more than the old 16KiB batch is allowed')
   const before=receipts.filter(r=>r.kind==='discovery').length
   for(const invalid of [[],['read','unknown'],['read',null],Array(25).fill('read')]){
     assert.equal((await dispatch('describe',{name:invalid},abort())).status,'error')
   }
-  const oversized=await executeCodeMode('return await tools.describe({name:'+JSON.stringify([bigA,bigB])+'})',dispatch,abort())
+  const oversized=await executeCodeMode('return await tools.describe({name:'+JSON.stringify([hugeA,hugeB])+'})',dispatch,abort())
   assert.equal(oversized.status,'error')
   assert.match(oversized.message,/Describe fewer functions/)
   assert.equal(receipts.filter(r=>r.kind==='discovery').length,before,'No partial successful receipt for invalid or oversized batches')
