@@ -237,11 +237,11 @@ export function EditorWorkspace({
   const { editorSection, editorChatOpen: chatOpen } = layout
   const section = enabled ? editorSection : chatTool === 'explorer' || chatTool === 'search' ? chatTool : null
   const [chatNavigationTabs, setChatNavigationTabs] = useState<('explorer' | 'search')[]>([])
-  function openChatNavigation(tool: 'explorer' | 'search') {
+  const openChatNavigation = useCallback((tool: 'explorer' | 'search') => {
     setChatNavigationTabs(previous => previous.includes(tool) ? previous : [...previous, tool])
     onSelectChatTool(tool)
-  }
-  const openExplorer = () => enabled ? onLayoutChange({ editorSection: 'explorer' }) : openChatNavigation('explorer')
+  }, [onSelectChatTool])
+  const openExplorer = useCallback(() => enabled ? onLayoutChange({ editorSection: 'explorer' }) : openChatNavigation('explorer'), [enabled, onLayoutChange, openChatNavigation])
   const sidebar = useRef<HTMLDivElement>(null)
   const sidebarId = useId()
 
@@ -417,6 +417,7 @@ export function EditorWorkspace({
     { kind: 'chat'; projectId: string | null; callId: string; file: ChatDiffSnapshot | PreviewFileDiff; proposed?: boolean }
   ))[]>([])
   const [activeDiff, setActiveDiff] = useState<string>()
+  const [pendingChatDiffSelection, setPendingChatDiffSelection] = useState<{ projectId: string; path: string }>()
   const visibleDiffTabs = diffTabs.filter(tab => tab.projectId === diffProjectId)
   const activeDiffTab = enabled || chatDiffOpen ? visibleDiffTabs.find(tab => tab.id === activeDiff) ?? (!enabled ? visibleDiffTabs.at(-1) : undefined) : undefined
   const selectedDiff = (enabled && !maximized || !enabled && chatDiffOpen) ? activeDiffTab : undefined
@@ -482,6 +483,9 @@ export function EditorWorkspace({
   function openChatDiff(callId: string, file: PreviewFileDiff, proposed = false) {
     const id = 'chat-diff:' + JSON.stringify([diffProjectId, callId])
     setDiffTabs(previous => previous.some(tab => tab.id === id) ? previous : [...previous, { kind: 'chat', id, projectId: diffProjectId, callId, file: proposed ? file : new ChatDiffSnapshot(file), proposed }])
+    if (diffProjectId && file.status !== 'deleted') {
+      setPendingChatDiffSelection({ projectId: diffProjectId, path: file.filename })
+    }
     setActiveDiagram(undefined)
     previews.deselect()
     activateDiff(id)
@@ -522,6 +526,24 @@ export function EditorWorkspace({
     [treeReady, project, root, directories, loadMore, recentByParent, revealPath])
   const explorerStarting = Boolean(project && (!root || (root.ok && (!treeReady || !gitPaintReady))))
   const selection = useExplorerSelection({ projectId: openProjectId, tree, expanded, active, toggleFolder, revealEntry })
+  useLayoutEffect(() => {
+    const target = pendingChatDiffSelection
+    if (!target) return
+    if (target.projectId !== diffProjectId) {
+      setPendingChatDiffSelection(undefined)
+      return
+    }
+    if (target.projectId !== openProjectId) return
+
+    selection.select(target.path)
+    const expandedToEntry = expandToEntry(target.path, false)
+    if (enabled && expandedToEntry) {
+      if (section !== 'explorer') openExplorer()
+      pendingTabReveal.current = target
+      setTabHighlight(target)
+    }
+    setPendingChatDiffSelection(undefined)
+  }, [pendingChatDiffSelection, diffProjectId, openProjectId, enabled, section, selection, expandToEntry, openExplorer])
   useEffect(() => {
     if (!tabHighlight || covered) return
     function clearAway(event: Event) {
