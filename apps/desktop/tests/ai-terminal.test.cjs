@@ -348,7 +348,7 @@ test('terminal waits clamp positive integers without changing process lifetime o
   const policy={mode:'Full access',recycle:async()=>assert.fail(),apply:async()=>assert.fail(),ask:async()=>assert.fail()}
   const {dispatch}=createWorkspaceRegistry(async()=>root,undefined,policy,8192,undefined,{manager,scope})
   for(const [name,args,defaultWait] of [['terminal',{command:'echo test'},1000],['monitor',{id:'fixture'},2000],['terminal_input',{id:'fixture',key:'Enter'},1000]]){
-    for(const [waitMs,expected] of [[undefined,defaultWait],[0,0],[5000,5000],[120000,5000]]){
+    for(const [waitMs,expected] of [[undefined,defaultWait],[0,0],[5000,5000],[120000,120000],[300000,300000],[999999,300000]]){
       const response=await dispatch(name,{...args,...(waitMs===undefined?{}:{waitMs})},signal)
       assert.equal(response.status,'running')
       assert.equal(waits.pop(),expected)
@@ -416,4 +416,45 @@ test('genuine PowerShell MSIX alias and executable retain process tree, monitor 
       for(const pid of pids)assert.throws(()=>process.kill(pid,0),/ESRCH/,'MSIX descendant escaped the private Job')
     }finally{await manager.close()}
   }
+})
+
+test('native terminal wait exceeds the former eight-second exec deadline without changing its wait API',windows,async t=>{
+  const root=await fixture(t)
+  const {AiTerminalProcesses}=await import('../electron/ai/terminal/processes.ts')
+  const {createWorkspaceRegistry}=await import('../electron/ai/codeMode/registry.ts')
+  const {executePythonCodeMode}=await import('../electron/ai/codeMode/executor.ts')
+  const manager=new AiTerminalProcesses();t.after(()=>manager.close())
+  const scope={owner:{},threadId:'a',projectId:'p',profileId:'p',runId:'r'}
+  const policy={mode:'Full access',recycle:async()=>assert.fail(),apply:async()=>assert.fail(),ask:async()=>assert.fail()}
+  const {dispatch}=createWorkspaceRegistry(async()=>root,undefined,policy,8192,undefined,{manager,scope})
+  await writeFile(path.join(root,'long.cjs'),"setTimeout(()=>{console.log('FINISHED');process.exit(7)},9000)")
+  const began=Date.now()
+  const result=await executePythonCodeMode('return tools.terminal(command="node long.cjs",waitMs=20000)',dispatch,signal)
+  assert.equal(result.status,'exited',JSON.stringify(result));assert.notEqual(result.exitCode,0)
+  assert.ok(Date.now()-began>8000);assert.match(text(result),/FINISHED/)
+})
+test('long monitor returns early on actual output and cancellation leaves its process owned',windows,async t=>{
+  const root=await fixture(t)
+  const {AiTerminalProcesses}=await import('../electron/ai/terminal/processes.ts')
+  const {createWorkspaceRegistry}=await import('../electron/ai/codeMode/registry.ts')
+  const {executeCodeMode}=await import('../electron/ai/codeMode/executor.ts')
+  const manager=new AiTerminalProcesses();t.after(()=>manager.close())
+  const scope={owner:{},threadId:'a',projectId:'p',profileId:'p',runId:'r'}
+  const policy={mode:'Full access',recycle:async()=>assert.fail(),apply:async()=>assert.fail(),ask:async()=>assert.fail()}
+  const {dispatch}=createWorkspaceRegistry(async()=>root,undefined,policy,8192,undefined,{manager,scope})
+  await writeFile(path.join(root,'short.cjs'),"setTimeout(()=>console.log('FIRST'),1200);setTimeout(()=>console.log('LAST'),3500)")
+  const first=await manager.start(scope,'node short.cjs',root,0,signal)
+  const code=cursor=>'return await tools.monitor({id:'+JSON.stringify(first.id)+',cursor:'+JSON.stringify(cursor)+',waitMs:300000})'
+  const began=Date.now()
+  const early=await executeCodeMode(code(first.nextCursor),dispatch,signal)
+  assert.equal(early.status,'running');assert.match(text(early),/FIRST/);assert.ok(Date.now()-began<5000)
+  const controller=new AbortController(),pending=executeCodeMode(code(early.nextCursor),dispatch,controller.signal)
+  setTimeout(()=>controller.abort(),120)
+  await assert.rejects(pending,{name:'AbortError'})
+  assert.equal(manager.statusOwned(scope.owner,scope.threadId,first.id).status,'running')
+  let last=await executeCodeMode(code(early.nextCursor),dispatch,signal)
+  assert.match(text(last),/LAST/)
+  for(let i=0;i<5&&last.status==='running';i++)last=await manager.monitor(scope,first.id,last.nextCursor,1000,signal)
+  await manager.close()
+  assert.equal(last.status,'exited')
 })

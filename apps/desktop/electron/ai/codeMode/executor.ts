@@ -1,4 +1,5 @@
 import { isJavaScriptCodeMode } from '../../../src/shared/codeModeLanguage.ts'
+import { terminalWaitMs, maxTerminalWaitMs, terminalWaitOverheadMs } from '../terminal/waitPolicy.ts'
 import { Worker } from 'node:worker_threads'
 import { createRequire } from 'node:module'
 import { DeferredOperation } from './approval.ts'
@@ -139,8 +140,13 @@ export async function executeCodeMode(code: unknown, dispatch: CodeModeDispatch,
     const error = (message: string) => settle({ status: 'error', code: 'EXEC_ERROR', message })
     const abort = () => settle(undefined, signal.reason)
     const began=Date.now()
-    let extended=false
+    let extended=false,deadline=began+8000
     let timeout = setTimeout(() => error('Code Mode exceeded its execution time limit.'), 8000)
+    const extend=(until:number,message:string)=>{
+      const next=Math.min(began+maxTerminalWaitMs+terminalWaitOverheadMs,until)
+      if(next<=deadline)return
+      deadline=next;clearTimeout(timeout);timeout=setTimeout(()=>error(message),Math.max(0,deadline-Date.now()))
+    }
     signal.addEventListener('abort', abort, { once: true })
     worker.on('error', () => error('Code Mode runtime failed.'))
     worker.on('exit', () => { if (!finished) error('Code Mode stopped unexpectedly.') })
@@ -212,13 +218,23 @@ export async function executeCodeMode(code: unknown, dispatch: CodeModeDispatch,
         error('Invalid tool invocation.'); return
       }
       if (!['discover','describe','read','list','search','create_file','edit_file','delete','terminal','monitor','terminal_input','terminate','skill_list'].includes(message.name)&&!isMcpFunctionName(message.name)) { reply(message.id, {status:'error',message:'Discover exact function names using the tools.discover and tools.describe in exec.'}); return }
-      if(isMcpFunctionName(message.name)&&!extended){extended=true;clearTimeout(timeout);timeout=setTimeout(()=>error('MCP execution timed out. Verify any external effects before retrying.'),Math.max(0,120000-(Date.now()-began)))}
+      if(isMcpFunctionName(message.name)&&!extended){extended=true;extend(began+120000,'MCP execution timed out. Verify any external effects before retrying.')}
       const readOnly = message.name === 'discover' || message.name === 'describe' || message.name === 'read' || message.name === 'list' || message.name === 'search' || message.name === 'monitor' || message.name === 'skill_list'
       // Mutations are bounded by the 24-call cap and serialized by the
       // workspace registry. The four-operation read concurrency cap remains.
       if (readOnly && concurrentReads >= 4) { reply(message.id, { status: 'error', message: 'Too many concurrent reads.' }); return }
       let envelope: {args?:unknown;options?:unknown}
       try { envelope = JSON.parse(message.json); validateJsonShape(envelope) } catch { reply(message.id, { status: 'error', message: 'Invalid tool parameters or nesting/element budget exceeded.' }); return }
+      // The outer guest wall deadline must allow the actual host terminal
+      // wait, including native launch and result transfer. The guest CPU
+      // guard stays unchanged, and a single exec remains absolutely bounded.
+      const terminalName=message.name
+      if(terminalName==='terminal'||terminalName==='monitor'||terminalName==='terminal_input'){
+        try{
+          const waitMs=terminalWaitMs((envelope.args as Record<string,unknown>|undefined)?.waitMs,terminalName==='monitor'?2000:1000)
+          if(waitMs>5000)extend(Date.now()+waitMs+terminalWaitOverheadMs,'Terminal wait exceeded the Code Mode execution budget. Monitor the existing process before retrying.')
+        }catch{/* Registry supplies the exact validation error. */}
+      }
       if (readOnly) concurrentReads++
       const id = message.id
       const task = dispatch(message.name, envelope?.args, operation.signal, envelope?.options).then(

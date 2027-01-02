@@ -5,6 +5,7 @@ import { skillContracts, readContracts, mutationContracts, terminalContracts } f
 import type { SkillsStore } from '../../skills/store.ts'
 import type { McpManager } from '../../mcp/manager.ts'
 import type { AiTerminalProcesses, TerminalScope } from '../terminal/processes.ts'
+import { terminalWaitMs } from '../terminal/waitPolicy.ts'
 import { validateTerminalInput } from '../terminal/terminalScreen.ts'
 import { createHash, randomUUID } from 'node:crypto'
 import { normalizeDiscoveryQuery, rankDiscovery } from './discovery.ts'
@@ -333,12 +334,8 @@ export function createWorkspaceRegistry(rootForProject: () => Promise<string|nul
       if(name==='terminal'||name==='monitor'||name==='terminal_input'||name==='terminate'){
         if(!terminal||!policy)fail('AI terminal is unavailable in this environment.')
         const {manager,scope}=terminal!
-        const wait=(value:unknown,fallback:number)=>{
-          if(value===undefined)return fallback
-          if(typeof value!=='number'||!Number.isInteger(value)||value<0)fail('waitMs must be a nonnegative integer in milliseconds. It waits for output, not process completion; values above 5000 are capped.')
-          return Math.min(value as number,5000)
-        }
-        if(name!=='terminate'&&Object.hasOwn(args,'timeoutMs'))fail('Use waitMs instead of timeoutMs. It waits up to 5000 ms for output, not process completion. A running process keeps its ID; use monitor for later output.')
+        const wait=(value:unknown,fallback:number)=>{try{return terminalWaitMs(value,fallback)}catch(error){throw new WorkspaceAccessError((error as Error).message)}}
+        if(name!=='terminate'&&Object.hasOwn(args,'timeoutMs'))fail('Use waitMs instead of timeoutMs. It waits up to 300000 ms for output, not process completion. A running process keeps its ID; use monitor for later output.')
         if(name==='terminal'){
           fields(args,['command','cwd','waitMs'])
           const command=string(args.command,'command',4096)
