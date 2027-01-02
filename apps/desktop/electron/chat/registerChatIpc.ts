@@ -2,7 +2,7 @@ import { BrowserWindow, ipcMain, type IpcMainInvokeEvent } from 'electron'
 import { ChatAttachmentError } from './chatAttachments'
 import type { AiResult } from '../../src/shared/ai'
 import type { ChatStore } from './chatStore'
-import type { ChatThreadPatch } from '../../src/shared/chatHistory'
+import { normalizeChatComposerSettings,type ChatThreadPatch } from '../../src/shared/chatHistory.ts'
 const validId = (id: unknown): id is string => typeof id === 'string' && !!id.length && id.length <= 200
 export function registerChatIpc(rendererUrl: string, store: ChatStore, stopThread?: (id:string)=>Promise<void>) {
   const url = new URL(rendererUrl).href
@@ -25,7 +25,7 @@ export function registerChatIpc(rendererUrl: string, store: ChatStore, stopThrea
   handle('update', async (id, input) => {
     if (!validId(id) || !input || typeof input !== 'object' || Object.keys(input).length !== 1) throw new Error('Invalid thread update.')
     const patch = input as ChatThreadPatch
-    if ('title' in patch && typeof patch.title === 'string' && patch.title.trim() && patch.title.length <= 500 || 'pinned' in patch && typeof patch.pinned === 'boolean' || 'archived' in patch && typeof patch.archived === 'boolean') {
+    if ('title' in patch && typeof patch.title === 'string' && patch.title.trim() && patch.title.length <= 500 || 'pinned' in patch && typeof patch.pinned === 'boolean' || 'archived' in patch && typeof patch.archived === 'boolean' || 'composerSettings' in patch && !!normalizeChatComposerSettings(patch.composerSettings)) {
       const updated=await store.update(id,patch)
       if('archived' in patch&&patch.archived)await stopThread?.(id)
       return updated

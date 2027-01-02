@@ -5,8 +5,9 @@ import { EditorWorkspace } from './components/layout/EditorWorkspace'
 import { ChatWorkspacePanelActions, type ChatWorkspaceTool } from './components/layout/ChatWorkspacePanels'
 import { ChatComposer, type ChatComposerHandle } from './components/chat/ChatComposer'
 import { useAiProvider, type AiProviderController } from './hooks/useAiProvider'
-import { aiModelKey, type AiModelSelection, type ServiceTier } from './shared/ai'
+import { aiModelKey, type AiModelSelection, type ApprovalMode, type ServiceTier } from './shared/ai'
 import { chatModelPreference } from './shared/chatModelPreference'
+import type { ChatComposerSettings } from './shared/chatHistory'
 import { type ComposerDraft } from './shared/composerMentions'
 import { useContextEstimate } from './hooks/useContextEstimate'
 import { chatHistoryBytes } from './shared/chatMemory'
@@ -91,32 +92,56 @@ function AppWorkspace({ startup, ai, settings: appSettings, updateSettings: upda
     efforts: model.efforts, supportsFastTier: model.supportsFastTier === true && model.providerKind !== 'custom', reasoningMode: model.reasoningMode, contextWindowTokens: model.contextWindowTokens,
     defaultEffort: model.defaultEffort ?? (model.efforts.includes('medium') ? 'medium' : model.efforts[0] ?? ''),
   }))
-  const [threadChoice, setThreadChoice] = useState<{ threadId: string; selection: AiModelSelection } | null>(null)
-  const explicitChoice = threadChoice && threadChoice.threadId === chat.composerThreadId ? threadChoice.selection : undefined
+  const choices = useRef(new Map<string,ChatComposerSettings>())
+  const [, refreshChoices] = useState(0)
+  const threadChoice = choices.current.get(chat.composerThreadId) ?? chat.active?.composerSettings
+  const savedModel = threadChoice?.model && modelOptions.find(model =>
+    model.profileId === threadChoice.model!.profileId && model.id === threadChoice.model!.modelId)
+  const explicitChoice = threadChoice?.model ? { model: savedModel?.value ?? threadChoice.model.modelId, effort: threadChoice.model.effort } : undefined
   let recentModelId: string | undefined
-  if (settings.defaultChatModel && chat.active) {
+  if (chat.active && !threadChoice?.model) {
     for (let index = chat.active.messages.length - 1; index >= 0; index--) {
       const message = chat.active.messages[index]
       if (message.role === 'assistant' && message.live?.model) { recentModelId = message.live.model; break }
     }
   }
-  const { chosen: chosenModel, preferred: preferredModel, waitingForDefault } = chatModelPreference(
-    modelOptions, settings.chatModelSelection, explicitChoice, settings.defaultChatModel, boundProfile, recentModelId)
+  const preference = chatModelPreference(modelOptions, settings.chatModelSelection, explicitChoice, settings.defaultChatModel, boundProfile, recentModelId)
+  const preferredModel = threadChoice?.model ? savedModel || undefined : preference.preferred
+  const chosenModel = preference.chosen
   const boundModel = modelOptions.find(model => model.profileId === boundProfile)
-  // Keep the last choice until its account and catalog can be validated. Do not
-  // paint (or send with) a substitute while a startup refresh can still find it.
   const modelsLoading = (!chat.historyReady && !!startup.state?.activeChatId) ||
-    (!!settings.defaultChatModel && !!chat.active && chat.historyLoading && !explicitChoice) ||
-    (ai.initialRefreshing && (waitingForDefault || !modelOptions.length || (!!chosenModel.model && !preferredModel)))
+    (!!chat.active && chat.historyLoading && !explicitChoice) ||
+    (ai.initialRefreshing && (preference.waitingForDefault || !modelOptions.length || (!!chosenModel.model && !preferredModel)))
   const selectedModel = modelsLoading ? undefined : preferredModel ?? boundModel ?? modelOptions[0]
   const modelSelection = selectedModel ? { model: selectedModel.value, effort: selectedModel === preferredModel && selectedModel.efforts.includes(chosenModel.effort) ? chosenModel.effort : selectedModel.defaultEffort } : { model: '', effort: '' }
-  const setModelSelection = (selection: AiModelSelection) => {
-    setThreadChoice({ threadId: chat.composerThreadId, selection })
-    if (settings.chatModelSelection.model !== selection.model || settings.chatModelSelection.effort !== selection.effort) updateAppSettings({ chatModelSelection: selection })
+  const approvalMode:ApprovalMode=threadChoice?.approvalMode??(chat.active?'Manual':settings.chatApprovalMode)
+  const preferredTier=threadChoice?.serviceTier??(chat.active?'standard':settings.chatServiceTier)
+  const serviceTier: ServiceTier = selectedModel?.supportsFastTier ? preferredTier : 'standard'
+  const saveChoice = (patch:Partial<ChatComposerSettings>) => {
+    const id=chat.composerThreadId
+    const current=choices.current.get(id)??chat.active?.composerSettings??{
+      model:selectedModel?{profileId:selectedModel.profileId,modelId:selectedModel.id,effort:modelSelection.effort}:null,
+      approvalMode,serviceTier:preferredTier
+    }
+    const next={...current,...patch}
+    if(JSON.stringify(current)===JSON.stringify(next)&&choices.current.has(id))return
+    choices.current.set(id,next);refreshChoices(v=>v+1)
+    if(chat.active?.id===id)void chat.saveComposerSettings(id,next)
+    else if(chat.historyReady){
+      // An unsent draft has no SQLite thread yet. Keep the historical
+      // default picker preferences for future drafts/restarts, but never
+      // modify them when switching or editing a saved chat.
+      const draftModel=patch.model&&modelOptions.find(model=>model.profileId===patch.model!.profileId&&model.id===patch.model!.modelId)
+      updateAppSettings({...(draftModel?{chatModelSelection:{model:draftModel.value,effort:patch.model!.effort}}:{}),
+        ...(patch.approvalMode?{chatApprovalMode:patch.approvalMode}:{}),...(patch.serviceTier?{chatServiceTier:patch.serviceTier}:{})})
+    }
   }
-  const serviceTier: ServiceTier = selectedModel?.supportsFastTier ? settings.chatServiceTier : 'standard'
+  const setModelSelection = (selection: AiModelSelection) => {
+    const target=modelOptions.find(model=>model.value===selection.model&&model.profileId===selectedModel?.profileId)??modelOptions.find(model=>model.value===selection.model)
+    if(target)saveChoice({model:{profileId:target.profileId,modelId:target.id,effort:selection.effort}})
+  }
   const switchFromProfileId = boundProfile && selectedModel && boundProfile !== selectedModel.profileId ? boundProfile : undefined
-  const [providerTransfer, setProviderTransfer] = useState<{ threadId: string; previous: string; model: string; profileId: string; effort: string; serviceTier: ServiceTier; text: string; draft: ComposerDraft } | null>(null)
+  const [providerTransfer, setProviderTransfer] = useState<{ threadId: string; previous: string; model: string; profileId: string; effort: string; serviceTier: ServiceTier; approvalMode: ApprovalMode; text: string; draft: ComposerDraft } | null>(null)
   const liveRun = chat.active?.messages.find(message => message.live?.status === 'running')?.live
   const running = !!liveRun
   // Composer selections apply to the next message; show the active run's
@@ -318,7 +343,7 @@ function AppWorkspace({ startup, ai, settings: appSettings, updateSettings: upda
     projectId: chat.projects.find(project => project.id === chat.currentProjectId)?.id,
     threadId: chat.composerThreadId,
     attachmentHistoryRevision: [chat.active?.messages.at(-1)?.live?.id??'',editing.edit?.preview?.id??'',...chat.pendingFollowUps.map(entry=>entry.id)].join(':'),
-    approvalMode: settings.chatApprovalMode, onApprovalMode: (mode: AppSettings['chatApprovalMode']) => updateAppSettings({ chatApprovalMode: mode }), modelSelection, onModelSelection: setModelSelection, serviceTier, onServiceTier: (tier: ServiceTier) => updateAppSettings({ chatServiceTier: tier }),
+    approvalMode, onApprovalMode: (mode: ApprovalMode) => saveChoice({approvalMode:mode}), modelSelection, onModelSelection: setModelSelection, serviceTier, onServiceTier: (tier: ServiceTier) => saveChoice({serviceTier:tier}),
     onStop: () => { activeMessages.current?.pauseFollow(); chat.cancelActive() },
     followUpBehavior:settings.followUpBehavior, pendingFollowUps:chat.pendingFollowUps.map(entry=>({...entry,text:entry.draft.text})), followUpsPaused:chat.followUpsPaused,
     onRemoveFollowUp:chat.removeFollowUp, onMoveFollowUp:chat.moveFollowUp, onResumeFollowUps:chat.resumeFollowUps,
@@ -426,16 +451,16 @@ function AppWorkspace({ startup, ai, settings: appSettings, updateSettings: upda
                   onSend={(text,draft) => {
                     if (!running && !selectedModel) return false
                     if (!running && switchFromProfileId && chat.active && selectedModel) {
-                      setProviderTransfer({ threadId: chat.active.id, previous: switchFromProfileId, model: selectedModel.id, profileId: selectedModel.profileId, effort: modelSelection.effort, serviceTier, text, draft })
+                      setProviderTransfer({ threadId: chat.active.id, previous: switchFromProfileId, model: selectedModel.id, profileId: selectedModel.profileId, effort: modelSelection.effort, serviceTier, approvalMode, text, draft })
                       return false
                     }
                     const send = () => {
                       if(running){
                         const next=selectedModel?.profileId===boundProfile?selectedModel:undefined
-                        return chat.enqueueFollowUp(text,draft,settings.followUpBehavior,next?.id,next?modelSelection.effort||undefined:undefined,next?serviceTier:undefined)
+                        return chat.enqueueFollowUp(text,draft,settings.followUpBehavior,next?.id,next?modelSelection.effort||undefined:undefined,next?serviceTier:undefined,approvalMode)
                       }
                       if(!selectedModel)return false
-                      const accepted=chat.send(text,draft,selectedModel.profileId,selectedModel.id,modelSelection.effort || undefined,undefined,serviceTier)
+                      const accepted=chat.send(text,draft,selectedModel.profileId,selectedModel.id,modelSelection.effort || undefined,undefined,serviceTier,approvalMode)
                       if(accepted)setModelSelection(modelSelection)
                       return accepted
                     }
@@ -491,10 +516,10 @@ function AppWorkspace({ startup, ai, settings: appSettings, updateSettings: upda
           <Button variant="primary" onClick={() => {
             const transfer = providerTransfer
             setProviderTransfer(null)
-            if (chat.active?.id !== transfer.threadId || boundProfile !== transfer.previous || selectedModel?.profileId !== transfer.profileId || selectedModel.id !== transfer.model || modelSelection.effort !== transfer.effort || serviceTier !== transfer.serviceTier) return
+            if (chat.active?.id !== transfer.threadId || boundProfile !== transfer.previous || selectedModel?.profileId !== transfer.profileId || selectedModel.id !== transfer.model || modelSelection.effort !== transfer.effort || serviceTier !== transfer.serviceTier || approvalMode !== transfer.approvalMode) return
             void (async()=>{
               if(editing.edit&&!await editing.dismiss())return
-              if(chat.send(transfer.text,transfer.draft,transfer.profileId,transfer.model,transfer.effort || undefined,transfer.previous,transfer.serviceTier)){
+              if(chat.send(transfer.text,transfer.draft,transfer.profileId,transfer.model,transfer.effort || undefined,transfer.previous,transfer.serviceTier,transfer.approvalMode)){
                 chat.clearSentDraft(transfer.draft)
                 setModelSelection(modelSelection)
               }
@@ -511,7 +536,7 @@ function AppWorkspace({ startup, ai, settings: appSettings, updateSettings: upda
         onOpenChange={open => { if (!open) editing.cancelConfirmation() }} actions={<>
           <Button autoFocus variant="ghost" disabled={editing.edit.busy} onClick={editing.cancelConfirmation}>Cancel</Button>
           <Button variant="destructive" disabled={editing.edit.busy} onClick={() => { void editing.confirm(async (text,draft,guard) => {
-            const accepted = !!selectedModel && await chat.replaceTurn(text,draft,selectedModel.profileId,selectedModel.id,modelSelection.effort || undefined,guard,switchFromProfileId,serviceTier)
+            const accepted = !!selectedModel && await chat.replaceTurn(text,draft,selectedModel.profileId,selectedModel.id,modelSelection.effort || undefined,guard,switchFromProfileId,serviceTier,approvalMode)
             if (accepted) setModelSelection(modelSelection)
             return accepted
           }) }}>Replace and send</Button>

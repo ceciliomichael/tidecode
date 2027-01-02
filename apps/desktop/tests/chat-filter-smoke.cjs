@@ -55,16 +55,24 @@ app.whenReady().then(async () => {
   const projects = await js(async () => (await window.tidecodeProjects.listProjects()).value)
   const a = projects.find(project => project.name === 'Alpha'), b = projects.find(project => project.name === 'Beta')
   assert.ok(a && b)
-  const providerId = await js(async () => {
-    const added=await window.tidecodeAi.saveCustomProvider({name:'Local',baseURL:'http://127.0.0.1:5555/v1',apiKey:'',discovery:'manual',models:['fixture-model']})
+  const preferencesOnly=process.argv.includes('--composer-preferences-only')
+  const providerId = await js(async preferencesOnly => {
+    const added=await window.tidecodeAi.saveCustomProvider({name:'Local',baseURL:'http://127.0.0.1:5555/v1',apiKey:'',discovery:'manual',models:preferencesOnly?['fixture-model','fixture-model-two']:['fixture-model']})
     if(!added.ok)throw Error(added.message)
     const provider=(await window.tidecodeAi.state()).value.customProviders[0]
     const enabled=await window.tidecodeAi.setModelEnabled('fixture-model',true,provider.id);if(!enabled.ok)throw Error(enabled.message)
+    if(preferencesOnly){
+      for(const model of ['fixture-model','fixture-model-two']){
+        const updated=await window.tidecodeAi.updateCustomModel(provider.id,model,{type:'effort',format:'',parameter:'reasoning_effort',enabled:'',disabled:'',defaultValue:'low',efforts:'low, high',min:'',max:'',budget:''},16384)
+        if(!updated.ok)throw Error(updated.message)
+        const on=await window.tidecodeAi.setModelEnabled(model,true,provider.id);if(!on.ok)throw Error(on.message)
+      }
+    }
     return provider.id
-  })
+  },preferencesOnly)
   for(const project of [a,b]){
     const id=randomUUID(), run=randomUUID(), text='Saved '+project.name+' conversation'
-    const start=await js((id,run,project,profileId,text)=>window.tidecodeAi.start({id:run,threadId:id,projectId:project,title:text,profileId,model:'fixture-model',text,approvalMode:'Manual'}),id,run,project.id,providerId,text)
+    const start=await js((id,run,project,profileId,text,model,effort,approvalMode)=>window.tidecodeAi.start({id:run,threadId:id,projectId:project,title:text,profileId,model,text,...(effort?{effort}:{}),approvalMode}),id,run,project.id,providerId,text,preferencesOnly&&project.id===b.id?'fixture-model-two':'fixture-model',preferencesOnly?'low':undefined,preferencesOnly&&project.id===a.id?'Approve for me':'Manual')
     assert.ok(start.ok, start.message)
     await until(()=>js(async id=>{const result=await window.tidecodeChatHistory.read(id);return result.ok&&result.value.some(message=>message.live?.status==='completed')},id),'saved '+project.name)
   }
@@ -93,6 +101,34 @@ app.whenReady().then(async () => {
     await content(thread.title)
   }
   win.webContents.reload(); await filter('Projects: Beta')
+  if(preferencesOnly){
+    const assertComposer=async(model,effort,approval)=>until(()=>js((model,effort,approval)=>{
+      const label=name=>[...document.querySelectorAll('button[aria-label="'+name+'"]')].find(x=>x.getClientRects().length)?.innerText.trim()
+      return label('Model')===model&&label('Reasoning effort')===effort&&label('Approval mode')===approval
+    },model,effort,approval),'composer '+model+'/'+effort+'/'+approval)
+    const threads=await getThreads(),ta=threads.find(t=>t.projectId===a.id),tb=threads.find(t=>t.projectId===b.id)
+    assert.ok(ta&&tb)
+    await click('button','Saved Beta conversation');await content('Saved Beta conversation')
+    await assertComposer('fixture-model-two','Low','Manual')
+    await label('Model');await click('[role="option"][aria-label^="fixture-model,"]')
+    await label('Model');await click('[role="option"][aria-label^="fixture-model-two,"]')
+    await label('Reasoning effort');await click('[role="option"]','High')
+    await label('Approval mode');await click('[role="option"]','Full access')
+    await until(async()=>{const row=(await getThreads()).find(t=>t.id===tb.id);return row?.composerSettings?.model?.modelId==='fixture-model-two'&&row.composerSettings.model.effort==='high'&&row.composerSettings.approvalMode==='Full access'},'Beta independently saved without send')
+    await label('Projects: Beta');await projectPicker(a.id);await filter('Projects: Alpha')
+    await click('button','Saved Alpha conversation');await content('Saved Alpha conversation')
+    await assertComposer('fixture-model','Low','Approve for me')
+    await label('Projects: Alpha');await projectPicker(b.id);await filter('Projects: Beta')
+    await click('button','Saved Beta conversation');await content('Saved Beta conversation')
+    await assertComposer('fixture-model-two','High','Full access')
+    win.webContents.reload();await filter('Projects: Beta');await content('Saved Beta conversation')
+    await assertComposer('fixture-model-two','High','Full access')
+    await label('Projects: Beta');await projectPicker(a.id);await filter('Projects: Alpha')
+    await click('button','Saved Alpha conversation');await content('Saved Alpha conversation')
+    await assertComposer('fixture-model','Low','Approve for me')
+    console.log('PASS: model, effort and approval selections isolated per chat across projects and reload')
+    app.exit(0);return
+  }
   if(process.argv.includes('--editor-reuse-only')){
     const thread=(await getThreads()).find(item=>item.title==='Saved Beta conversation')
     await click('button',thread.title); await content(thread.title)

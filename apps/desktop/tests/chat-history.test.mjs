@@ -566,3 +566,66 @@ test('hidden discovery receipts project onto visible thinking slots without chan
   const joined=groupReasoningForDisplay(visible.reasoning,'abcde',[],visible.receipts.length)
   assert.deepEqual(joined.get(0).map(group=>[group.firstIndex,group.lastIndex]),[[0,3]])
 })
+
+test('composer settings persist separately across chats, projects, restart, branch and queued execution',async()=>{
+  const home=await mkdtemp(path.join(tmpdir(),'tidecode-composer-settings-'));let store=new ChatStore(home)
+  try{
+    const first={...request('pref-a','thread-a','project-a'),model:'model-a',effort:'high',approvalMode:'Full access',serviceTier:'fast'}
+    const second={...request('pref-b','thread-b','project-b'),model:'model-b',effort:'low',approvalMode:'Manual'}
+    await store.begin(first)
+    const old={id:'queued-old',runId:first.id,threadId:first.threadId,projectId:first.projectId,text:'Queued',draft:{text:'Queued',mentions:[]},behavior:'queue',profileId:first.profileId,model:first.model,effort:first.effort,approvalMode:first.approvalMode,serviceTier:first.serviceTier}
+    await store.enqueueFollowUp(old,old.text)
+    const choice={model:{profileId:first.profileId,modelId:'model-new',effort:'medium'},approvalMode:'Approve for me',serviceTier:'standard'}
+    await store.update(first.threadId,{composerSettings:choice})
+    await store.checkpoint(first.id,'Done','',1,null,{id:first.id,type:'completed'})
+    await store.begin(second);await store.checkpoint(second.id,'Done','',1,null,{id:second.id,type:'completed'})
+    await store.begin({...first,id:'queued-run',text:old.text,draft:old.draft,followUpId:old.id})
+    await store.checkpoint('queued-run','Done','',1,null,{id:'queued-run',type:'completed'})
+    const get=async id=>(await store.list()).find(t=>t.id===id)?.composerSettings
+    assert.deepEqual(await get(first.threadId),choice,'pinned queued run cannot overwrite next composer choice')
+    assert.deepEqual(await get(second.threadId),{model:{profileId:second.profileId,modelId:'model-b',effort:'low'},approvalMode:'Manual',serviceTier:'standard'})
+    await store.close();store=new ChatStore(home)
+    assert.deepEqual(await get(first.threadId),choice)
+    assert.equal((await get(second.threadId)).model.effort,'low')
+    const branch=await store.branch(first.threadId,first.id)
+    assert.deepEqual(branch.composerSettings,choice)
+    await store.update(branch.id,{composerSettings:{...choice,approvalMode:'Manual'}})
+    assert.deepEqual(await get(first.threadId),choice,'branch choice no longer shares state')
+    await assert.rejects(store.update(first.threadId,{composerSettings:{...choice,approvalMode:'unsafe'}}),/Invalid/)
+  }finally{await store.close();await rm(home,{recursive:true,force:true})}
+})
+
+test('legacy chat settings recover last model but never silently broaden approval',async()=>{
+  const home=await mkdtemp(path.join(tmpdir(),'tidecode-composer-migrate-'));let store=new ChatStore(home)
+  try{
+    const run={...request('old-turn'),model:'legacy-model',effort:'ultra',approvalMode:'Full access'}
+    await store.begin(run);await store.checkpoint(run.id,'Done','',1,null,{id:run.id,type:'completed'})
+    await store.close()
+    const db=new DatabaseSync(path.join(home,'.tidecode','chats.sqlite'))
+    db.exec('ALTER TABLE threads DROP COLUMN composer_json');db.close()
+    store=new ChatStore(home)
+    assert.deepEqual((await store.list())[0].composerSettings,{model:{profileId:run.profileId,modelId:'legacy-model',effort:''},approvalMode:'Manual',serviceTier:'standard'})
+  }finally{await store.close();await rm(home,{recursive:true,force:true})}
+})
+
+test('long tool-heavy turns retain all receipts without blocking later reads or terminal operations',async()=>{
+  const home=await mkdtemp(path.join(tmpdir(),'tidecode-long-receipts-'));let store=new ChatStore(home)
+  try{
+    const run=request('long-tools');await store.begin(run)
+    for(let i=0;i<76;i++)await store.appendToolReceipt(run.id,{id:'read-'+i,kind:'read',label:'Read source',path:'source.ts',text:'x'.repeat(32_000),startLine:1,endLine:500})
+    const final={id:'final-shell',kind:'error',label:'Terminal result fixture',message:'Still able to save tool results'}
+    await store.appendToolReceipt(run.id,final)
+    const file={path:'file.ts',addedLines:1,removedLines:1}
+    const preview={id:'long-mutation',kind:'edit',path:'file.ts',summary:'Edit file.ts',files:[file],diffs:[{filename:'file.ts',oldContent:'one',newContent:'two',status:'modified'}]}
+    const mutation={id:preview.id,kind:'mutation',label:'Edited file.ts',action:'edit',path:'file.ts',files:[file],addedLines:1,removedLines:1}
+    await store.beginMutation(run.id,home,preview,'old','new',mutation)
+    await store.finishMutation(run.id,preview.id,'applied',mutation)
+    await store.checkpoint(run.id,'Completed after many tools.','',1,null,{id:run.id,type:'completed'})
+    await store.close();store=new ChatStore(home)
+    const receipts=(await store.read(run.threadId)).at(-1).live.toolReceipts
+    assert.equal(receipts.length,78)
+    assert.equal(receipts[0].text.length,32_000)
+    assert.deepEqual(receipts.at(-2),final)
+    assert.deepEqual(receipts.at(-1),mutation)
+  }finally{await store.close();await rm(home,{recursive:true,force:true})}
+})

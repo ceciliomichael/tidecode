@@ -2,7 +2,7 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import type { AiRunEvent, ApprovalMode, ServiceTier } from '../shared/ai'
 import { workspaceNotifications } from '../shared/notifications'
 import { useNotificationMessage } from './useNotificationMessage'
-import type { ChatStartRequest, ChatThreadPatch, FollowUpEntry } from '../shared/chatHistory'
+import type { ChatStartRequest, ChatThreadPatch, ChatComposerSettings, FollowUpEntry } from '../shared/chatHistory'
 import { defaultContextCompaction, type ContextCompactionSettings } from '../shared/contextCompaction'
 import { advanceReasoning, advanceAssistantText } from '../shared/reasoningTimeline'
 import { appendChatStreamDeltas, type ChatStreamDelta } from '../shared/chatStreaming'
@@ -22,6 +22,7 @@ export interface Conversation {
   updatedAt: number
   messages: ChatMessage[]
   providerProfileId?: string
+  composerSettings?: ChatComposerSettings
   pinned: boolean
   archived: boolean
   loaded?: boolean
@@ -460,7 +461,7 @@ export function useConversations(initialProjects: ChatProject[], initialProjectI
 
   /** Ordinary turns paint immediately; a replacement must not truncate the UI
    * until the single guarded SQLite transaction actually committed. */
-  function start(text: string, original: ComposerDraft, profileId: string, model: string, effort?: string, replace?: ChatStartRequest['replace'], switchFromProfileId?: string, queued?:FollowUpEntry, serviceTier:ServiceTier='standard'): Promise<boolean> | undefined {
+  function start(text: string, original: ComposerDraft, profileId: string, model: string, effort?: string, replace?: ChatStartRequest['replace'], switchFromProfileId?: string, queued?:FollowUpEntry, serviceTier:ServiceTier='standard', approvalForTurn:ApprovalMode=approvalMode): Promise<boolean> | undefined {
     const bridge = window.tidecodeAi
     const thread=queued?conversationsRef.current.find(item=>item.id===queued.threadId):active
     const targetProject=queued?.projectId??currentProjectId
@@ -473,6 +474,7 @@ export function useConversations(initialProjects: ChatProject[], initialProjectI
       setHistoryError('This conversation changed. Reopen the message to edit it.'); return
     }
     const now = Date.now(), runId = crypto.randomUUID()
+    const composerSettings:ChatComposerSettings={model:{profileId,modelId:model,effort:effort??''},approvalMode:queued?.approvalMode??approvalForTurn,serviceTier:queued?.serviceTier??serviceTier}
     const draft: ComposerDraft = { text: original.text, mentions: original.mentions }
     const title = thread?.title ?? (draftTitle.trim() || text.replace(/\s+/g, ' ').slice(0,100)).slice(0,500)
     const run: TurnInFlight = { threadId: id, projectId: targetProject, draftKey:queued?(editorView?queued.threadId:'chat:'+queued.threadId):draftKey, draft, title: draftTitle, newThread: !thread, editor: editorView, followUpId:queued?.id, waiting: [], buffered: replace ? [] : undefined }
@@ -485,9 +487,9 @@ export function useConversations(initialProjects: ChatProject[], initialProjectI
     turns.current.set(runId, run)
     setHistoryError(undefined)
     if (!replace) {
-      if (thread) setConversations(previous => previous.map(thread => thread.id === id ? { ...thread, updatedAt: now, messages: [...thread.messages, ...pair(text)] } : thread))
+      if (thread) setConversations(previous => previous.map(thread => thread.id === id ? { ...thread, ...(!queued?{composerSettings}:{}), updatedAt: now, messages: [...thread.messages, ...pair(text)] } : thread))
       else {
-        setConversations(previous => [{ id, title, projectId: currentProjectId, providerProfileId: profileId, updatedAt: now, messages: pair(text), loaded: true, pinned: false, archived: false }, ...previous])
+        setConversations(previous => [{ id, title, projectId: currentProjectId, providerProfileId: profileId, composerSettings, updatedAt: now, messages: pair(text), loaded: true, pinned: false, archived: false }, ...previous])
         if (editorView) { editorTabs.open(currentProjectId, id); editorTabs.updateDraft(id, { title: '' }) }
         setActiveId(id)
       }
@@ -497,7 +499,7 @@ export function useConversations(initialProjects: ChatProject[], initialProjectI
       finish(runId, run, 'error'); setHistoryError(message)
       return false
     }
-    return bridge.start({ id: runId, profileId, model, effort, threadId: id, projectId: targetProject, title, text, draft, replace, switchFromProfileId,approvalMode:queued?.approvalMode??approvalMode,serviceTier:queued?.serviceTier??serviceTier,contextCompaction:queued?.contextCompaction??contextCompaction,followUpId:queued?.id }).then(result => {
+    return bridge.start({ id: runId, profileId, model, effort, threadId: id, projectId: targetProject, title, text, draft, replace, switchFromProfileId,approvalMode:queued?.approvalMode??approvalForTurn,serviceTier:queued?.serviceTier??serviceTier,contextCompaction:queued?.contextCompaction??contextCompaction,followUpId:queued?.id }).then(result => {
       if (!result.ok) return fail(result.message)
       const canonical = result.value.text
       if (switchFromProfileId) setConversations(previous => previous.map(thread => thread.id === id ? { ...thread, providerProfileId: profileId } : thread))
@@ -536,7 +538,7 @@ export function useConversations(initialProjects: ChatProject[], initialProjectI
     })
   }
   useLayoutEffect(()=>{drainQueue.current=drainPending})
-  function enqueueActive(text:string,draft:ComposerDraft,behavior:'queue'|'steer',model?:string,effort?:string,serviceTier?:ServiceTier){
+  function enqueueActive(text:string,draft:ComposerDraft,behavior:'queue'|'steer',model?:string,effort?:string,serviceTier?:ServiceTier,approvalForTurn:ApprovalMode=approvalMode){
     if(!active||active.archived||!window.tidecodeAi?.enqueueFollowUp)return false
     const threadId=active.id,runId=activeRuns.current.get(threadId)
     if(!runId)return false
@@ -544,7 +546,7 @@ export function useConversations(initialProjects: ChatProject[], initialProjectI
     if(!followUpsRef.current.some(entry=>entry.threadId===threadId))pausePending(threadId,false)
     const id=crypto.randomUUID()
     void queueOperation(async()=>{
-      const result=await window.tidecodeAi!.enqueueFollowUp(runId,{id,text,draft,behavior,model,effort,approvalMode,serviceTier,contextCompaction})
+      const result=await window.tidecodeAi!.enqueueFollowUp(runId,{id,text,draft,behavior,model,effort,approvalMode:approvalForTurn,serviceTier,contextCompaction})
       if(!result.ok)throw new Error(result.message)
       // Persistence succeeded. A failed refresh must not restore a duplicate draft.
       try{await refreshFollowUps()}
@@ -620,14 +622,15 @@ export function useConversations(initialProjects: ChatProject[], initialProjectI
     selectChat,
     branchChat,
     rememberProject,
+    saveComposerSettings:(id:string,composerSettings:ChatComposerSettings)=>updateThread(id,{composerSettings}),
     renameChat,
     togglePin,
     toggleArchive,
     composerDraft: { ...editorTabs.draftFor(draftKey), onChange: (draft: ComposerDraft) => editorTabs.updateDraft(draftKey, draft) },
     clearSentDraft: (draft: ComposerDraft) => editorTabs.clearSentDraft(draftKey,draft),
-    send: (text: string, draft: ComposerDraft, profile: string, model: string, effort?: string, switchFromProfileId?: string, serviceTier?:ServiceTier) => !!start(text,draft,profile,model,effort,undefined,switchFromProfileId,undefined,serviceTier),
-    replaceTurn: (text: string, draft: ComposerDraft, profile: string, model: string, effort: string | undefined, replace: NonNullable<ChatStartRequest['replace']>, switchFromProfileId?: string, serviceTier?:ServiceTier) =>
-      start(text,draft,profile,model,effort,replace,switchFromProfileId,undefined,serviceTier) ?? Promise.resolve(false),
+    send: (text: string, draft: ComposerDraft, profile: string, model: string, effort?: string, switchFromProfileId?: string, serviceTier?:ServiceTier, approvalForTurn?:ApprovalMode) => !!start(text,draft,profile,model,effort,undefined,switchFromProfileId,undefined,serviceTier,approvalForTurn),
+    replaceTurn: (text: string, draft: ComposerDraft, profile: string, model: string, effort: string | undefined, replace: NonNullable<ChatStartRequest['replace']>, switchFromProfileId?: string, serviceTier?:ServiceTier, approvalForTurn?:ApprovalMode) =>
+      start(text,draft,profile,model,effort,replace,switchFromProfileId,undefined,serviceTier,approvalForTurn) ?? Promise.resolve(false),
     cancelActive: () => { if (activeId) void cancelThread(activeId, 'before-output') }, cancelThread, focusComposer,
     pendingFollowUps: followUps.filter(entry=>entry.threadId===activeId),
     followUpsPaused: !!activeId&&pausedFollowUps.current.has(activeId),

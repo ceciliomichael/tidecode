@@ -11,13 +11,13 @@ import { normalizeContextCompaction, type CompactionReceipt } from '../../src/sh
 import type { CreatedParent } from '../ai/codeMode/createdParents.ts'
 import { nextPreflightCheckpoint, parsePreflightCheckpoint, type PreflightCall } from '../ai/codeMode/preflight.ts'
 import type { AiRunEvent, AiTextMessage, AiContextEstimate, WorkspaceToolReceipt, MutationPreview, WorkspaceDiff } from '../../src/shared/ai'
-import type { FollowUpEntry, ChatStartRequest, ChatThreadMetadata, ChatThreadPatch, StoredChatMessage } from '../../src/shared/chatHistory'
+import { normalizeChatComposerSettings, type ChatComposerSettings, type FollowUpEntry, type ChatStartRequest, type ChatThreadMetadata, type ChatThreadPatch, type StoredChatMessage } from '../../src/shared/chatHistory.ts'
 import { ChatAttachments, ChatAttachmentError, isAttachmentAlias } from './chatAttachments.ts'
 import { validateChatDraft } from './chatDraft.ts'
 import { spliceDraft, type ComposerDraft } from '../../src/shared/composerMentions.ts'
 import type { Snapshot, RollbackOperation, RollbackChange, RollbackSession } from '../ai/codeMode/rollback.ts'
 
-type ThreadRow = { id: string; title: string; project_id: string; updated_at: number; profile_id: string; pinned: number; archived: number }
+type ThreadRow = { id: string; title: string; project_id: string; updated_at: number; profile_id: string; pinned: number; archived: number; composer_json?:string|null }
 type TurnRow = { activity_deferred?: number; reasoning_segments_json?: string | null; text_segments_json?: string | null; run_id: string; user_text: string; assistant_text: string; reasoning: string; model: string; status: 'running' | 'completed' | 'cancelled' | 'error'; started_at: number; thinking_at: number | null; text_at: number | null; finished_at: number | null; error: string | null; input_tokens: number | null; output_tokens: number | null; owner_pid: number; draft_json: string | null; draft_relative_text: string | null; tool_receipts_json: string | null; context_json: string | null }
 type RollbackSessionHeader = Omit<RollbackSession, 'changes' | 'draft'>
 export type RollbackSessionSummary = RollbackSessionHeader & { paths: Pick<RollbackChange, 'path' | 'root'>[]; draft?: ComposerDraft }
@@ -34,7 +34,16 @@ function rollbackDraft(raw: unknown): ComposerDraft | undefined {
   try { return raw ? validateChatDraft(JSON.parse(String(raw))) : undefined }
   catch { return undefined /* Optional draft damage never invalidates the actual journal. */ }
 }
-const metadata = (row: ThreadRow): ChatThreadMetadata => ({ id: row.id, title: row.title, projectId: row.project_id, updatedAt: row.updated_at, providerProfileId: row.profile_id, pinned: !!row.pinned, archived: !!row.archived })
+function readComposerSettings(row:ThreadRow):ChatComposerSettings|undefined {
+  try{return row.composer_json?normalizeChatComposerSettings(JSON.parse(row.composer_json)):undefined}catch{return undefined}
+}
+const metadata = (row: ThreadRow): ChatThreadMetadata => {
+  const composerSettings=readComposerSettings(row)
+  return { id: row.id, title: row.title, projectId: row.project_id, updatedAt: row.updated_at, providerProfileId: row.profile_id, pinned: !!row.pinned, archived: !!row.archived, ...(composerSettings?{composerSettings}:{}) }
+}
+function composerForRequest(request:ChatStartRequest):ChatComposerSettings {
+  return {model:{profileId:request.profileId,modelId:request.model,effort:request.effort??''},approvalMode:request.approvalMode??'Manual',serviceTier:request.serviceTier??'standard'}
+}
 const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch (error) { return (error as NodeJS.ErrnoException).code !== 'ESRCH' } }
 type ProviderTrace = { profileId:string; messages:ModelMessage[] }
 type CompactionState = { profileId:string; stepCount:number; rawPrefixHash:string; history:ModelMessage[] }
@@ -177,6 +186,17 @@ export class ChatStore {
         CREATE INDEX IF NOT EXISTS turns_thread_order ON turns(thread_id,seq);
         CREATE UNIQUE INDEX IF NOT EXISTS turns_one_running ON turns(thread_id) WHERE status='running';
       `)
+      if(!db.prepare('PRAGMA table_info(threads)').all().some(column=>column.name==='composer_json')){
+        db.exec('ALTER TABLE threads ADD COLUMN composer_json TEXT')
+        // Old turns preserve their model, but not reliably their effort,
+        // service tier or exact access mode. Do not infer broader access.
+        const rows=db.prepare('SELECT h.id,h.profile_id,(SELECT model FROM turns t WHERE t.thread_id=h.id ORDER BY t.seq DESC LIMIT 1) AS model FROM threads h').all()
+        const save=db.prepare('UPDATE threads SET composer_json=? WHERE id=?')
+        for(const row of rows){
+          const model=typeof row.model==='string'&&row.model?{profileId:String(row.profile_id),modelId:row.model,effort:''}:null
+          save.run(JSON.stringify({model,approvalMode:'Manual',serviceTier:'standard'}),String(row.id))
+        }
+      }
       // Older databases may still contain an unused primer column. Never read
       // or write it; leave old database files intact rather than rebuilding them.
       if (version < 2) db.exec(`ALTER TABLE turns ADD COLUMN draft_json TEXT;
@@ -421,8 +441,12 @@ export class ChatStore {
         db.prepare('DELETE FROM turns WHERE thread_id=? AND seq>=?').run(request.threadId,target.seq)
         if(finalizing&&pendingRevert) db.prepare('DELETE FROM code_reverts WHERE id=?').run(pendingRevert.id)
       }
-      if (!existing) db.prepare('INSERT INTO threads(id,title,project_id,profile_id,updated_at) VALUES(?,?,?,?,?)').run(request.threadId, request.title, request.projectId, request.profileId, now)
-      else db.prepare('UPDATE threads SET updated_at=?,profile_id=? WHERE id=?').run(now,request.profileId,request.threadId)
+      const prefs=JSON.stringify(composerForRequest(request))
+      if (!existing) db.prepare('INSERT INTO threads(id,title,project_id,profile_id,updated_at,composer_json) VALUES(?,?,?,?,?,?)').run(request.threadId, request.title, request.projectId, request.profileId, now,prefs)
+      // A queued turn retains its pinned execution settings, but must not
+      // overwrite the latest composer choices for subsequent messages.
+      else if(request.followUpId)db.prepare('UPDATE threads SET updated_at=?,profile_id=? WHERE id=?').run(now,request.profileId,request.threadId)
+      else db.prepare('UPDATE threads SET updated_at=?,profile_id=?,composer_json=? WHERE id=?').run(now,request.profileId,prefs,request.threadId)
       if(request.followUpId){
         const row=db.prepare('SELECT entry_json,id FROM chat_followups WHERE thread_id=? ORDER BY position LIMIT 1').get(request.threadId)
         if(row?.id!==request.followUpId)throw new Error('The pending message order changed. Review the queue before resuming.')
@@ -452,13 +476,12 @@ export class ChatStore {
     })
   }
   private appendReceipt(db:DatabaseSync,id:string,receipt:WorkspaceToolReceipt, runningOnly=true) {
-    const row = db.prepare("SELECT tool_receipts_json FROM turns WHERE run_id=? AND (?=0 OR (owner_pid=? AND status='running'))").get(id,+runningOnly,process.pid)
-    if (!row) throw new Error('Chat checkpoint no longer exists.')
-    const receipts = row.tool_receipts_json ? JSON.parse(String(row.tool_receipts_json)) as WorkspaceToolReceipt[] : []
-    if (receipts.length >= 64) throw new Error('Tool activity limit reached.')
-    const serialized = JSON.stringify([...receipts, receipt])
-    if (serialized.length > 2_000_000) throw new Error('Tool activity is too large.')
-    db.prepare('UPDATE turns SET tool_receipts_json=? WHERE run_id=?').run(serialized,id)
+    // Append directly in SQLite; a long turn must never lose its ability
+    // to read, execute, or journal mutations just because it has many receipts.
+    // The per-tool payload limits and actual provider context budget remain.
+    const serialized=JSON.stringify(receipt)
+    const changed=db.prepare("UPDATE turns SET tool_receipts_json=json_insert(COALESCE(tool_receipts_json,'[]'),'$[#]',json(?)) WHERE run_id=? AND (?=0 OR (owner_pid=? AND status='running')) AND json_type(COALESCE(tool_receipts_json,'[]'))='array'").run(serialized,id,+runningOnly,process.pid)
+    if(!changed.changes)throw new Error('Chat checkpoint no longer exists.')
   }
   async appendToolReceipt(id: string, receipt: WorkspaceToolReceipt) { this.appendReceipt(await this.db(),id,receipt) }
 
@@ -466,12 +489,12 @@ export class ChatStore {
     const db=await this.db()
     db.exec('BEGIN IMMEDIATE')
     try {
-      // Reserve the successful receipt's budget before any file can change.
-      const row=db.prepare("SELECT tool_receipts_json FROM turns WHERE run_id=? AND owner_pid=? AND status='running'").get(id,process.pid)
+      // Validate the existing receipt journal and prospective serialization before mutation.
+      const row=db.prepare("SELECT json_type(COALESCE(tool_receipts_json,'[]')) AS receiptType FROM turns WHERE run_id=? AND owner_pid=? AND status='running'").get(id,process.pid)
       if(!row)throw new Error('Chat checkpoint no longer exists.')
       if(db.prepare("SELECT 1 FROM code_reverts r JOIN threads h ON h.project_id=r.project_id JOIN turns t ON t.thread_id=h.id WHERE t.run_id=? AND (r.state<>'preview' OR r.inflight IS NOT NULL OR r.owner_pid<>? OR r.thread_id=h.id)").get(id,process.pid))throw new Error('Resolve the pending workspace revert before modifying files.')
-      const receipts=row.tool_receipts_json?JSON.parse(String(row.tool_receipts_json)) as WorkspaceToolReceipt[]:[]
-      if(receipts.length>=64||JSON.stringify([...receipts,receipt]).length>2_000_000)throw new Error('Tool activity budget reached.')
+      if(row.receiptType!=='array')throw new Error('Invalid tool journal.')
+      JSON.stringify(receipt)
       db.prepare("INSERT INTO code_mutations(run_id,id,state,root,before_hash,after_hash,preview_json,before_snapshot) VALUES(?,?,'started',?,?,?,?,?)").run(id,preview.id,root,beforeHash,afterHash,JSON.stringify(preview),before ? JSON.stringify(before) : null)
       db.exec('COMMIT')
     }catch(error){db.exec('ROLLBACK');throw error}
@@ -758,7 +781,10 @@ export class ChatStore {
       if (!db.prepare("UPDATE threads SET archived=?,pinned=CASE WHEN ? THEN 0 ELSE pinned END WHERE id=? AND NOT EXISTS(SELECT 1 FROM code_reverts WHERE thread_id=threads.id AND (state<>'preview' OR inflight IS NOT NULL OR owner_pid<>?))").run(+patch.archived,+patch.archived,id,process.pid).changes)
         throw new Error('Resolve the pending workspace revert first.')
     }
-    else db.prepare('UPDATE threads SET pinned=? WHERE id=? AND archived=0').run(+patch.pinned,id)
+    else if('composerSettings' in patch){
+      const settings=normalizeChatComposerSettings(patch.composerSettings)
+      if(!settings||!db.prepare('UPDATE threads SET composer_json=? WHERE id=? AND archived=0').run(JSON.stringify(settings),id).changes)throw new Error('Invalid or archived chat preferences.')
+    }else db.prepare('UPDATE threads SET pinned=? WHERE id=? AND archived=0').run(+patch.pinned,id)
     const row = db.prepare('SELECT * FROM threads WHERE id=?').get(id) as ThreadRow | undefined
     if (!row) throw new Error('Thread not found.')
     return metadata(row)
@@ -810,13 +836,13 @@ export class ChatStore {
       const prefix = db.prepare('SELECT run_id,status FROM turns WHERE thread_id=? AND seq<=? ORDER BY seq').all(threadId,target.seq) as Pick<TurnRow,'run_id'|'status'>[]
       if (prefix.some(turn => turn.status === 'running')) throw new Error('Cannot branch an incomplete response.')
       const now = Date.now(), title = 'Branch · ' + source.title.slice(0,491)
-      db.prepare('INSERT INTO threads(id,title,project_id,profile_id,updated_at) VALUES(?,?,?,?,?)').run(id,title,source.project_id,source.profile_id,now)
+      db.prepare('INSERT INTO threads(id,title,project_id,profile_id,updated_at,composer_json) VALUES(?,?,?,?,?,?)').run(id,title,source.project_id,source.profile_id,now,source.composer_json??null)
       const copy = db.prepare(`INSERT INTO turns(run_id,thread_id,user_text,assistant_text,reasoning,model,status,owner_pid,started_at,thinking_at,text_at,finished_at,error,input_tokens,output_tokens,draft_json,draft_relative_text,replacement,provider_json,tool_receipts_json,context_json,reasoning_segments_json,text_segments_json,approval_option,preflight_json,compaction_json)
         SELECT ?,?,user_text,assistant_text,reasoning,model,status,owner_pid,started_at,thinking_at,text_at,finished_at,error,input_tokens,output_tokens,draft_json,draft_relative_text,0,provider_json,tool_receipts_json,context_json,reasoning_segments_json,text_segments_json,approval_option,preflight_json,compaction_json FROM turns WHERE run_id=? AND thread_id=?`)
       const copyArtifacts=db.prepare("INSERT INTO code_mutations(run_id,id,state,root,before_hash,after_hash,preview_json,owned) SELECT ?,id,state,root,before_hash,after_hash,preview_json,0 FROM code_mutations WHERE run_id=? AND state='applied'")
       for (const turn of prefix) { const runId=randomUUID();copy.run(runId,id,turn.run_id,threadId);copyArtifacts.run(runId,turn.run_id) }
       db.exec('COMMIT')
-      return {id,title,projectId:source.project_id,providerProfileId:source.profile_id,updatedAt:now,pinned:false,archived:false}
+      return metadata({...source,id,title,updated_at:now,pinned:0,archived:0})
     } catch (error) { db.exec('ROLLBACK'); await this.attachments.remove(id).catch(()=>undefined); throw error }
   }
   async deleteArchived(id: string) {

@@ -22,7 +22,7 @@ export function chatModelPreference<T extends ChatModelCandidate>(models: readon
   boundProfile: string | undefined, recentModelId: string | undefined) {
   const wantsDefault = !explicit && !boundProfile && !!configured
   const defaultModel = wantsDefault && configured ? models.find(model => model.profileId === configured.profileId && model.id === configured.modelId) : undefined
-  const recent = !explicit && boundProfile && configured && recentModelId
+  const recent = !explicit && boundProfile && recentModelId
     ? models.find(model => model.profileId === boundProfile && model.id === recentModelId) : undefined
   const chosen = explicit ?? (defaultModel && configured ? { model: defaultModel.value, effort: configured.effort }
     : recent ? { model: recent.value, effort: last.model === recent.value ? last.effort : recent.defaultEffort } : last)
