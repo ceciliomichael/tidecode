@@ -5,7 +5,6 @@ import { codeModeToolName, type CodeModeInput } from '../../../src/shared/codeMo
 import { workspaceContracts, terminalContracts, skillContracts } from '../../../src/shared/builtinFunctions.ts'
 import { builtinCatalogPreflight, preflightDescribeHint } from '../../../src/shared/builtinCatalog.ts'
 import type { CodeModeDispatch } from './registry.ts'
-import { executeConfiguredCodeMode } from './executor.ts'
 
 export type PreflightCall = {toolName:typeof codeModeToolName;input:CodeModeInput;result:unknown}
 
@@ -14,14 +13,19 @@ export function previewListPreflight(terminalEnabled:boolean,skillsEnabled=false
 }
 
 /** Actual matched native List results, not an injected full tool schema.
+ * These are fixed host-authored discovery calls: unlike arbitrary model code
+ * they need no guest interpreter. Keep the exact language-specific call source
+ * for provider replay and verify the native result against the static preview.
  * Separate categories exclude MCP and avoid cursor or provider dependencies. */
 export async function listPreflight(dispatch:CodeModeDispatch,terminalEnabled:boolean,signal:AbortSignal,skillsEnabled=false):Promise<PreflightCall[]>{
   const results:PreflightCall[]=[]
   for(const call of builtinCatalogPreflight(terminalEnabled,skillsEnabled)){
     signal.throwIfAborted()
-    const result=await executeConfiguredCodeMode(call.input.code,dispatch,signal)
+    const category=call.result.tools[0].category
+    const result=await dispatch('discover',{category,limit:10},signal)
+    signal.throwIfAborted()
     if(JSON.stringify(result)!==JSON.stringify(call.result))
-      throw new Error('Could not list the complete TideCode '+call.result.tools[0].category+' catalog.')
+      throw new Error('Could not list the complete TideCode '+category+' catalog.')
     results.push({...call,result})
   }
   return results

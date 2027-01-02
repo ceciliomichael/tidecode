@@ -57,11 +57,53 @@ test('preflight respects actual files and aborts; matched hidden read results us
   assert.doesNotMatch(JSON.stringify(paired),/OUTSIDE PRIVATE|IGNORED RULE/)
 })
 
-test('static preview built-in catalog equals real guarded registry results',async()=>{
+test('direct hidden preflight preserves guest-verified built-in catalog and exact protocol bytes in every availability configuration',async()=>{
   const {listPreflight,previewListPreflight}=await import('../electron/ai/codeMode/preflight.ts')
   const {createWorkspaceRegistry}=await import('../electron/ai/codeMode/registry.ts')
-  const registry=createWorkspaceRegistry(async()=>null,undefined,{mode:'Manual',ask:async()=>assert.fail(),apply:async()=>assert.fail(),recycle:async()=>assert.fail()})
-  assert.deepEqual(previewListPreflight(false),await listPreflight(registry.dispatch,false,signal()))
+  const {executeConfiguredCodeMode}=await import('../electron/ai/codeMode/executor.ts')
+  const policy={mode:'Manual',ask:async()=>assert.fail(),apply:async()=>assert.fail(),recycle:async()=>assert.fail()}
+  for(const budget of [768,8192])for(const terminal of [false,true])for(const skills of [false,true]){
+    const registry=createWorkspaceRegistry(async()=>null,undefined,policy,budget,undefined,terminal?{}:undefined,undefined,skills?{}:undefined)
+    const preview=previewListPreflight(terminal,skills)
+    const calls=[]
+    const direct=await listPreflight(async(name,args,...rest)=>{
+      calls.push([name,args])
+      return registry.dispatch(name,args,...rest)
+    },terminal,signal(),skills)
+    assert.deepEqual(calls,preview.map(call=>['discover',{category:call.result.tools[0].category,limit:10}]))
+    assert.deepEqual(direct,preview)
+    const guest=[]
+    for(const call of preview)guest.push({...call,result:await executeConfiguredCodeMode(call.input.code,registry.dispatch,signal())})
+    assert.equal(JSON.stringify(direct),JSON.stringify(guest))
+    assert.equal(JSON.stringify(preflightMessages(direct)),JSON.stringify(preflightMessages(guest)))
+  }
+})
+test('hidden native built-in preflight does not persist live MCP discovery',async()=>{
+  const {listPreflight,previewListPreflight}=await import('../electron/ai/codeMode/preflight.ts')
+  const {createWorkspaceRegistry}=await import('../electron/ai/codeMode/registry.ts')
+  const policy={mode:'Manual',ask:async()=>assert.fail(),apply:async()=>assert.fail(),recycle:async()=>assert.fail()}
+  let available=[{name:'mcp.Fixture.read',category:'mcp',server:'Fixture',tool:'read',description:'Read fixture external resource.'}]
+  const registry=createWorkspaceRegistry(async()=>null,undefined,policy,8192,undefined,undefined,{contracts:()=>available})
+  const builtins=await listPreflight(registry.dispatch,false,signal())
+  assert.deepEqual(builtins,previewListPreflight(false))
+  const discovered=await registry.dispatch('discover',{category:'mcp',limit:10},signal())
+  assert.deepEqual(discovered.tools.map(tool=>tool.name),['mcp.Fixture.read'])
+  available=[{name:'mcp.Fixture.search',category:'mcp',server:'Fixture',tool:'search',description:'Search fixture external resource.'}]
+  assert.deepEqual(await listPreflight(registry.dispatch,false,signal()),builtins)
+  assert.deepEqual((await registry.dispatch('discover',{category:'mcp',limit:10},signal())).tools.map(tool=>tool.name),['mcp.Fixture.search'])
+})
+
+test('hidden direct discovery rejects mismatched catalogs and both pre-dispatch and in-dispatch aborts',async()=>{
+  const {listPreflight,previewListPreflight}=await import('../electron/ai/codeMode/preflight.ts')
+  await assert.rejects(listPreflight(async()=>({kind:'tool-list',tools:[],nextCursor:null}),false,signal()),/complete TideCode workspace catalog/)
+  const before=new AbortController();before.abort()
+  await assert.rejects(listPreflight(async()=>assert.fail('aborted call must not dispatch'),true,before.signal,true))
+  const during=new AbortController()
+  let calls=0
+  await assert.rejects(listPreflight(async()=>{
+    calls++;during.abort();return previewListPreflight(true,true)[0].result
+  },true,during.signal,true))
+  assert.equal(calls,1,'No later category can dispatch after cancellation')
 })
 test('empty and whitespace-only AGENTS.md never enter the preflight; blanking revokes prior instructions',async t=>{
   const {nextPreflightCheckpoint,initialPreflightMessages,previewListPreflight}=await import('../electron/ai/codeMode/preflight.ts')

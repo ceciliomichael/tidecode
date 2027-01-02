@@ -99,11 +99,15 @@ test('AI SDK streams through public Responses endpoint and only completes on ter
   const usage = await streamChat('test-token',req,new AbortController().signal,part=>partList.push(part),transport(events))
   assert.deepEqual(usage,{inputTokens:1,outputTokens:1})
   const textParts = partList.filter(x=>x.type==='text')
-  assert.ok(textParts.length > 4, 'Single burst is released as readable chunks')
+  assert.equal(textParts.length,1,'Provider bursts must not be artificially paced before the renderer.')
   assert.equal(textParts.map(x=>x.delta).join(''),reply)
+  // A separate provider delta is queued, but must not reach the renderer once
+  // the first real delta triggers cancellation.
+  const extra={...events[2],delta:'Late text'}
+  const cancellable=[...events.slice(0,3),extra,...events.slice(3)]
   const cancelled = new AbortController(), stopped=[]
-  await assert.rejects(streamChat('test-token',req,cancelled.signal,part=>{stopped.push(part); if (part.type==='text') cancelled.abort()},transport(events)))
-  assert.equal(stopped.filter(x=>x.type==='text').length,1,'Stop interrupts smoothed output')
+  await assert.rejects(streamChat('test-token',req,cancelled.signal,part=>{stopped.push(part); if (part.type==='text') cancelled.abort()},transport(cancellable)))
+  assert.deepEqual(stopped.filter(x=>x.type==='text').map(x=>x.delta),[reply],'Stop prevents subsequent provider deltas')
   await assert.rejects(streamChat('test-token',req,new AbortController().signal,()=>{},transport(events.slice(0,-1))))
 })
 

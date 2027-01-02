@@ -87,3 +87,23 @@ test('official compatibility adapter streams reasoning, sends false as a boolean
   assert.equal(events.filter(event=>event.type==='text').map(event=>event.delta).join(''),'Answer')
   assert.deepEqual(usage,{inputTokens:2,outputTokens:3})
 })
+
+
+test('ordinary custom provider replies emit raw bursts without token pacing and cancel subsequent deltas',async()=>{
+  const model={id:'model',name:'Model',enabled:true,reasoning:defaultReasoningDraft}
+  const profile={id:'fixture',name:'Fixture',baseURL:'http://localhost:5678/v1',apiKey:'',discovery:'manual',models:[model]}
+  const request={id:'run',profileId:'fixture',model:'model',messages:[{role:'user',content:'Hi'}]}
+  const burst=('Unicode \u{1F680} stays intact. ').repeat(80)
+  const transport=(followUp=false)=>async()=>{
+    const chunk=(delta,finish_reason=null)=>({id:'test',object:'chat.completion.chunk',created:1,model:'model',choices:[{index:0,delta,finish_reason}]})
+    const chunks=[chunk({reasoning_content:'Thinking in a single provider delta.'}),chunk({content:burst}),...(followUp?[chunk({content:'Late text'})]:[]),chunk({},'stop'),{id:'test',choices:[],usage:{prompt_tokens:2,completion_tokens:3,total_tokens:5}}]
+    return new Response(chunks.map(event=>'data: '+JSON.stringify(event)+'\n\n').join('')+'data: [DONE]\n\n',{headers:{'content-type':'text/event-stream'}})
+  }
+  const received=[]
+  assert.deepEqual(await streamCustomChat(profile,model,request,new AbortController().signal,event=>received.push(event),transport()),{inputTokens:2,outputTokens:3})
+  assert.deepEqual(received.filter(event=>event.type==='text').map(event=>event.delta),[burst])
+  assert.equal(received.filter(event=>event.type==='reasoning').map(event=>event.delta).join(''),'Thinking in a single provider delta.')
+  const stopped=[],controller=new AbortController()
+  await assert.rejects(streamCustomChat(profile,model,request,controller.signal,event=>{stopped.push(event);if(event.type==='text')controller.abort()},transport(true)))
+  assert.deepEqual(stopped.filter(event=>event.type==='text').map(event=>event.delta),[burst])
+})

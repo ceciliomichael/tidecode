@@ -1,6 +1,6 @@
 import { providerContextError } from '../contextError.ts'
 import { createOpenAI } from '@ai-sdk/openai'
-import { smoothStream, streamText } from 'ai'
+import { streamText } from 'ai'
 import { createProviderStreamIdle } from '../streamIdle.ts'
 import { codeModeTools, ContextLimitError, type CodeModeStep } from '../../codeMode/loop.ts'
 import type { AiRunRequest, AiRunEvent, ServiceTier } from '../../../../src/shared/ai'
@@ -23,15 +23,6 @@ export function normalizeRequest(body: string, task = false, codeMode = false, s
   const allowed = ['model', 'input', 'instructions', 'reasoning', 'include', ...(codeMode ? ['tools', 'tool_choice'] : [])]
   return JSON.stringify({ ...Object.fromEntries(Object.entries(parsed).filter(([key]) => allowed.includes(key))), ...(serviceTier === 'fast' && !task ? { service_tier: 'fast' } : {}), store: false, stream: true })
 }
-// Smooth provider bursts without imposing a fixed character-by-character speed.
-function presentationChunk(buffer: string): string | null {
-  if (!buffer) return null
-  // Larger queued chunks drain faster; short deltas remain intact.
-  let end = Math.min(buffer.length, Math.max(16, Math.ceil(buffer.length / 12)))
-  if (end < buffer.length && /[\uD800-\uDBFF]/.test(buffer[end - 1])) end++
-  return buffer.slice(0, end)
-}
-
 export async function streamChat(token: string, request: AiRunRequest, signal: AbortSignal, emit: (event: AiRunEvent) => void, transport = fetch, step?: CodeModeStep) {
   let budgetError: ContextLimitError | undefined
   let tierError: Error | undefined
@@ -57,7 +48,7 @@ export async function streamChat(token: string, request: AiRunRequest, signal: A
     const result = streamText({ model: provider.responses(request.model), messages: step?.messages ?? request.messages, ...(step ? { tools: codeModeTools } : {}), ...(request.system ? { system: request.system } : {}),
       providerOptions: { openai: { store: false, ...(request.effort ? { reasoningEffort: request.effort, ...(request.effort !== 'none' && !request.task ? { reasoningSummary: 'auto' as const } : {}) } : {}) } },
       abortSignal: idle.signal, maxRetries: 0, includeRawChunks: true,
-      ...(request.task || step || fast ? { onError: () => undefined } : {}), ...(!request.task ? { experimental_transform: smoothStream({ delayInMs: 16, chunking: presentationChunk }) } : {}) })
+      ...(request.task || step || fast ? { onError: () => undefined } : {}) })
     let completed = false, toolStreaming = false
     const reasoningParts = new Set<string>()
     let reasoningTail = ''

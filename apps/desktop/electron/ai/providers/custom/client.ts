@@ -1,6 +1,6 @@
 import { ProviderContextError, providerContextError } from '../contextError.ts'
 import { createOpenAICompatible } from '@ai-sdk/openai-compatible'
-import { smoothStream, streamText } from 'ai'
+import { streamText } from 'ai'
 import { createProviderStreamIdle } from '../streamIdle.ts'
 import { codeModeTools, ContextLimitError, type CodeModeStep } from '../../codeMode/loop.ts'
 import type { AiRunEvent, AiRunRequest } from '../../../../src/shared/ai'
@@ -104,7 +104,7 @@ export async function streamCustomChat(profile: CustomProfile, model: CustomMode
       ...(request.system ? { system: request.system } : {}),
       ...(request.task ? { maxOutputTokens: request.taskOutputTokens??1024 } : {}),
       abortSignal: idle.signal,
-      ...(request.task || step || deepSeek ? { onError: () => undefined } : {}), ...(!request.task ? { experimental_transform: smoothStream({ delayInMs: 16, chunking: 'word' }) } : {}),
+      ...(request.task || step || deepSeek ? { onError: () => undefined } : {}),
     })
     let finished = false, toolStreaming = false
     for await (const part of response.fullStream) {
