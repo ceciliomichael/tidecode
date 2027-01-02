@@ -575,7 +575,7 @@ test('composer settings persist separately across chats, projects, restart, bran
     await store.begin(first)
     const old={id:'queued-old',runId:first.id,threadId:first.threadId,projectId:first.projectId,text:'Queued',draft:{text:'Queued',mentions:[]},behavior:'queue',profileId:first.profileId,model:first.model,effort:first.effort,approvalMode:first.approvalMode,serviceTier:first.serviceTier}
     await store.enqueueFollowUp(old,old.text)
-    const choice={model:{profileId:first.profileId,modelId:'model-new',effort:'medium'},approvalMode:'Approve for me',serviceTier:'standard'}
+    const choice={model:{profileId:first.profileId,modelId:'model-new',effort:'medium'},serviceTier:'standard'}
     await store.update(first.threadId,{composerSettings:choice})
     await store.checkpoint(first.id,'Done','',1,null,{id:first.id,type:'completed'})
     await store.begin(second);await store.checkpoint(second.id,'Done','',1,null,{id:second.id,type:'completed'})
@@ -583,19 +583,24 @@ test('composer settings persist separately across chats, projects, restart, bran
     await store.checkpoint('queued-run','Done','',1,null,{id:'queued-run',type:'completed'})
     const get=async id=>(await store.list()).find(t=>t.id===id)?.composerSettings
     assert.deepEqual(await get(first.threadId),choice,'pinned queued run cannot overwrite next composer choice')
-    assert.deepEqual(await get(second.threadId),{model:{profileId:second.profileId,modelId:'model-b',effort:'low'},approvalMode:'Manual',serviceTier:'standard'})
-    await store.close();store=new ChatStore(home)
+    assert.deepEqual(await get(second.threadId),{model:{profileId:second.profileId,modelId:'model-b',effort:'low'},serviceTier:'standard'})
+    await store.close()
+    // Historical per-thread approval must not affect the global selector.
+    const legacyDb=new DatabaseSync(path.join(home,'.tidecode','chats.sqlite'))
+    legacyDb.prepare('UPDATE threads SET composer_json=? WHERE id=?').run(JSON.stringify({...choice,approvalMode:'Full access'}),first.threadId)
+    legacyDb.close()
+    store=new ChatStore(home)
     assert.deepEqual(await get(first.threadId),choice)
     assert.equal((await get(second.threadId)).model.effort,'low')
     const branch=await store.branch(first.threadId,first.id)
     assert.deepEqual(branch.composerSettings,choice)
-    await store.update(branch.id,{composerSettings:{...choice,approvalMode:'Manual'}})
+    await store.update(branch.id,{composerSettings:{...choice,serviceTier:'fast'}})
     assert.deepEqual(await get(first.threadId),choice,'branch choice no longer shares state')
-    await assert.rejects(store.update(first.threadId,{composerSettings:{...choice,approvalMode:'unsafe'}}),/Invalid/)
+    await assert.rejects(store.update(first.threadId,{composerSettings:{...choice,serviceTier:'unsafe'}}),/Invalid/)
   }finally{await store.close();await rm(home,{recursive:true,force:true})}
 })
 
-test('legacy chat settings recover last model but never silently broaden approval',async()=>{
+test('legacy chat settings recover last model without deriving global approval',async()=>{
   const home=await mkdtemp(path.join(tmpdir(),'tidecode-composer-migrate-'));let store=new ChatStore(home)
   try{
     const run={...request('old-turn'),model:'legacy-model',effort:'ultra',approvalMode:'Full access'}
@@ -604,7 +609,7 @@ test('legacy chat settings recover last model but never silently broaden approva
     const db=new DatabaseSync(path.join(home,'.tidecode','chats.sqlite'))
     db.exec('ALTER TABLE threads DROP COLUMN composer_json');db.close()
     store=new ChatStore(home)
-    assert.deepEqual((await store.list())[0].composerSettings,{model:{profileId:run.profileId,modelId:'legacy-model',effort:''},approvalMode:'Manual',serviceTier:'standard'})
+    assert.deepEqual((await store.list())[0].composerSettings,{model:{profileId:run.profileId,modelId:'legacy-model',effort:''},serviceTier:'standard'})
   }finally{await store.close();await rm(home,{recursive:true,force:true})}
 })
 

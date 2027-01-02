@@ -474,7 +474,7 @@ export function useConversations(initialProjects: ChatProject[], initialProjectI
       setHistoryError('This conversation changed. Reopen the message to edit it.'); return
     }
     const now = Date.now(), runId = crypto.randomUUID()
-    const composerSettings:ChatComposerSettings={model:{profileId,modelId:model,effort:effort??''},approvalMode:queued?.approvalMode??approvalForTurn,serviceTier:queued?.serviceTier??serviceTier}
+    const composerSettings:ChatComposerSettings={model:{profileId,modelId:model,effort:effort??''},serviceTier:queued?.serviceTier??serviceTier}
     const draft: ComposerDraft = { text: original.text, mentions: original.mentions }
     const title = thread?.title ?? (draftTitle.trim() || text.replace(/\s+/g, ' ').slice(0,100)).slice(0,500)
     const run: TurnInFlight = { threadId: id, projectId: targetProject, draftKey:queued?(editorView?queued.threadId:'chat:'+queued.threadId):draftKey, draft, title: draftTitle, newThread: !thread, editor: editorView, followUpId:queued?.id, waiting: [], buffered: replace ? [] : undefined }

@@ -114,14 +114,14 @@ function AppWorkspace({ startup, ai, settings: appSettings, updateSettings: upda
     (ai.initialRefreshing && (preference.waitingForDefault || !modelOptions.length || (!!chosenModel.model && !preferredModel)))
   const selectedModel = modelsLoading ? undefined : preferredModel ?? boundModel ?? modelOptions[0]
   const modelSelection = selectedModel ? { model: selectedModel.value, effort: selectedModel === preferredModel && selectedModel.efforts.includes(chosenModel.effort) ? chosenModel.effort : selectedModel.defaultEffort } : { model: '', effort: '' }
-  const approvalMode:ApprovalMode=threadChoice?.approvalMode??(chat.active?'Manual':settings.chatApprovalMode)
+  const approvalMode:ApprovalMode=settings.chatApprovalMode
   const preferredTier=threadChoice?.serviceTier??(chat.active?'standard':settings.chatServiceTier)
   const serviceTier: ServiceTier = selectedModel?.supportsFastTier ? preferredTier : 'standard'
   const saveChoice = (patch:Partial<ChatComposerSettings>) => {
     const id=chat.composerThreadId
     const current=choices.current.get(id)??chat.active?.composerSettings??{
       model:selectedModel?{profileId:selectedModel.profileId,modelId:selectedModel.id,effort:modelSelection.effort}:null,
-      approvalMode,serviceTier:preferredTier
+      serviceTier:preferredTier
     }
     const next={...current,...patch}
     if(JSON.stringify(current)===JSON.stringify(next)&&choices.current.has(id))return
@@ -133,7 +133,7 @@ function AppWorkspace({ startup, ai, settings: appSettings, updateSettings: upda
       // modify them when switching or editing a saved chat.
       const draftModel=patch.model&&modelOptions.find(model=>model.profileId===patch.model!.profileId&&model.id===patch.model!.modelId)
       updateAppSettings({...(draftModel?{chatModelSelection:{model:draftModel.value,effort:patch.model!.effort}}:{}),
-        ...(patch.approvalMode?{chatApprovalMode:patch.approvalMode}:{}),...(patch.serviceTier?{chatServiceTier:patch.serviceTier}:{})})
+        ...(patch.serviceTier?{chatServiceTier:patch.serviceTier}:{})})
     }
   }
   const setModelSelection = (selection: AiModelSelection) => {
@@ -343,7 +343,7 @@ function AppWorkspace({ startup, ai, settings: appSettings, updateSettings: upda
     projectId: chat.projects.find(project => project.id === chat.currentProjectId)?.id,
     threadId: chat.composerThreadId,
     attachmentHistoryRevision: [chat.active?.messages.at(-1)?.live?.id??'',editing.edit?.preview?.id??'',...chat.pendingFollowUps.map(entry=>entry.id)].join(':'),
-    approvalMode, onApprovalMode: (mode: ApprovalMode) => saveChoice({approvalMode:mode}), modelSelection, onModelSelection: setModelSelection, serviceTier, onServiceTier: (tier: ServiceTier) => saveChoice({serviceTier:tier}),
+    approvalMode, onApprovalMode: (mode: ApprovalMode) => updateAppSettings({chatApprovalMode:mode}), modelSelection, onModelSelection: setModelSelection, serviceTier, onServiceTier: (tier: ServiceTier) => saveChoice({serviceTier:tier}),
     onStop: () => { activeMessages.current?.pauseFollow(); chat.cancelActive() },
     followUpBehavior:settings.followUpBehavior, pendingFollowUps:chat.pendingFollowUps.map(entry=>({...entry,text:entry.draft.text})), followUpsPaused:chat.followUpsPaused,
     onRemoveFollowUp:chat.removeFollowUp, onMoveFollowUp:chat.moveFollowUp, onResumeFollowUps:chat.resumeFollowUps,

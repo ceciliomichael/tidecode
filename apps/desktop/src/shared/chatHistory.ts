@@ -1,4 +1,4 @@
-import { approvalModes, serviceTiers, type AiResult, type ServiceTier, type ApprovalMode, type AiTaskModelSelection } from './ai.ts'
+import { serviceTiers, type AiResult, type ServiceTier, type AiTaskModelSelection } from './ai.ts'
 import { normalizeTaskModelSelection } from './chatModelPreference.ts'
 import type { ComposerDraft } from './composerMentions'
 
@@ -7,7 +7,6 @@ export interface ChatAttachment { path: string; name: string; kind: 'file'; medi
 
 export interface ChatComposerSettings {
   model: AiTaskModelSelection | null
-  approvalMode: ApprovalMode
   serviceTier: ServiceTier
 }
 
@@ -15,8 +14,9 @@ export function normalizeChatComposerSettings(value:unknown):ChatComposerSetting
   if(!value||typeof value!=='object'||Array.isArray(value))return undefined
   const input=value as Partial<ChatComposerSettings>
   const model=input.model===null?null:normalizeTaskModelSelection(input.model)
-  if(input.model!==null&&!model||!approvalModes.includes(input.approvalMode as ApprovalMode)||!serviceTiers.includes(input.serviceTier as ServiceTier))return undefined
-  return {model,approvalMode:input.approvalMode!,serviceTier:input.serviceTier!}
+  if(input.model!==null&&!model||!serviceTiers.includes(input.serviceTier as ServiceTier))return undefined
+  // Ignore any historical per-chat approval; global app settings alone choose access.
+  return {model,serviceTier:input.serviceTier!}
 }
 
 export interface ChatThreadMetadata {

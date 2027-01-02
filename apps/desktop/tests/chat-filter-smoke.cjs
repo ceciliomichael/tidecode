@@ -114,10 +114,11 @@ app.whenReady().then(async () => {
     await label('Model');await click('[role="option"][aria-label^="fixture-model-two,"]')
     await label('Reasoning effort');await click('[role="option"]','High')
     await label('Approval mode');await click('[role="option"]','Full access')
-    await until(async()=>{const row=(await getThreads()).find(t=>t.id===tb.id);return row?.composerSettings?.model?.modelId==='fixture-model-two'&&row.composerSettings.model.effort==='high'&&row.composerSettings.approvalMode==='Full access'},'Beta independently saved without send')
+    await until(async()=>{const row=(await getThreads()).find(t=>t.id===tb.id);return row?.composerSettings?.model?.modelId==='fixture-model-two'&&row.composerSettings.model.effort==='high'&&!('approvalMode' in row.composerSettings)},'Beta model and effort independently saved without send')
+    await until(()=>js(async()=> (await window.tidecodeSettings.read()).value.chatApprovalMode==='Full access'),'global approval persisted')
     await label('Projects: Beta');await projectPicker(a.id);await filter('Projects: Alpha')
     await click('button','Saved Alpha conversation');await content('Saved Alpha conversation')
-    await assertComposer('fixture-model','Low','Approve for me')
+    await assertComposer('fixture-model','Low','Full access')
     await label('Projects: Alpha');await projectPicker(b.id);await filter('Projects: Beta')
     await click('button','Saved Beta conversation');await content('Saved Beta conversation')
     await assertComposer('fixture-model-two','High','Full access')
@@ -125,8 +126,8 @@ app.whenReady().then(async () => {
     await assertComposer('fixture-model-two','High','Full access')
     await label('Projects: Beta');await projectPicker(a.id);await filter('Projects: Alpha')
     await click('button','Saved Alpha conversation');await content('Saved Alpha conversation')
-    await assertComposer('fixture-model','Low','Approve for me')
-    console.log('PASS: model, effort and approval selections isolated per chat across projects and reload')
+    await assertComposer('fixture-model','Low','Full access')
+    console.log('PASS: model and effort isolated per chat; approval global across projects and reload')
     app.exit(0);return
   }
   if(process.argv.includes('--editor-reuse-only')){

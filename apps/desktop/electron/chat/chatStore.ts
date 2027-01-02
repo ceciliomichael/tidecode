@@ -42,7 +42,7 @@ const metadata = (row: ThreadRow): ChatThreadMetadata => {
   return { id: row.id, title: row.title, projectId: row.project_id, updatedAt: row.updated_at, providerProfileId: row.profile_id, pinned: !!row.pinned, archived: !!row.archived, ...(composerSettings?{composerSettings}:{}) }
 }
 function composerForRequest(request:ChatStartRequest):ChatComposerSettings {
-  return {model:{profileId:request.profileId,modelId:request.model,effort:request.effort??''},approvalMode:request.approvalMode??'Manual',serviceTier:request.serviceTier??'standard'}
+  return {model:{profileId:request.profileId,modelId:request.model,effort:request.effort??''},serviceTier:request.serviceTier??'standard'}
 }
 const alive = (pid: number) => { try { process.kill(pid, 0); return true } catch (error) { return (error as NodeJS.ErrnoException).code !== 'ESRCH' } }
 type ProviderTrace = { profileId:string; messages:ModelMessage[] }
@@ -188,13 +188,13 @@ export class ChatStore {
       `)
       if(!db.prepare('PRAGMA table_info(threads)').all().some(column=>column.name==='composer_json')){
         db.exec('ALTER TABLE threads ADD COLUMN composer_json TEXT')
-        // Old turns preserve their model, but not reliably their effort,
-        // service tier or exact access mode. Do not infer broader access.
+        // Old turns preserve their model, but not reliably their effort or service tier.
+        // Approval is global and never inferred from a saved thread.
         const rows=db.prepare('SELECT h.id,h.profile_id,(SELECT model FROM turns t WHERE t.thread_id=h.id ORDER BY t.seq DESC LIMIT 1) AS model FROM threads h').all()
         const save=db.prepare('UPDATE threads SET composer_json=? WHERE id=?')
         for(const row of rows){
           const model=typeof row.model==='string'&&row.model?{profileId:String(row.profile_id),modelId:row.model,effort:''}:null
-          save.run(JSON.stringify({model,approvalMode:'Manual',serviceTier:'standard'}),String(row.id))
+          save.run(JSON.stringify({model,serviceTier:'standard'}),String(row.id))
         }
       }
       // Older databases may still contain an unused primer column. Never read
