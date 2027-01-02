@@ -20,6 +20,9 @@ Read [AGENTS.md](AGENTS.md) first. This is a short working handoff, not release 
 
 ## Current checkpoint and next steps
 
+- Jan 3: per-chat composer settings, uncapped durable receipt sequence, count-paged workspace/terminal/skill results and truthful MCP/dispatch failures, immediate provider deltas and direct byte-parity preflight installed locally. All 296 backend tests, native preference/filter smoke, TypeScript and Windows x64 NSIS packaging passed; installed 1.0.1 archive SHA-256 matches the packaged archive. No release/push or profile reset. Existing unrelated working-tree UI/docs edits preserved. TideBridge and TideBot received matching linked paging changes.
+
+
 - Jan 2: synchronized TideBridge Code Mode local data helpers, optional tools imports, explicit exec-only and Describe-first guidance, and guest/MCP output hardening. 284 backend tests, JavaScript switch tests (3), typecheck, native Windows production Code Mode smoke and NSIS build passed. The same-version 1.0.1 development package was installed locally and its app.asar SHA-256 matched the build. No release, push, or app-profile reset.
 
 - Dec 31: TideCode 1.0.1 is published Windows x64 only and installed on Michael's PC (PR #202; 271 backend tests, Windows CI and installer checksum verified). Original GitHub repository now has `main`, `develop`, and `legacy` only; all earlier commit histories were preserved and old releases/tags removed. Windows CI and local installer integrity passed. Use the original checkout on `develop`; Improved README and actual demo screenshots merged into main through PR #201 on explicit user request; future work stays on develop until Michael requests a main update.
